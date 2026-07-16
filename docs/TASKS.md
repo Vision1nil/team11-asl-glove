@@ -33,7 +33,7 @@ This board is ordered by dependency. A checked software task still requires the 
 ## Phase 3: R4 data foundation
 
 - [ ] Implement real serial ingestion, reconnect/backoff, malformed-line counts, sequence gaps, and stale detection.
-- [ ] Implement direction-safe calibration with minimum-span validation and stable profile IDs.
+- [x] Implement direction-safe calibration with minimum-span validation and stable profile IDs.
 - [ ] Store complete immutable recordings with session, label, calibration, timestamps, and raw rows.
 - [ ] Extract named recording-level features and reject too-short/transition-heavy windows.
 - [ ] Add thin inspect, calibrate, and collect commands.
