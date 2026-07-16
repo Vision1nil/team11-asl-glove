@@ -31,6 +31,30 @@ cp .env.example .env
 
 Do not fill in `FLEX_PIN_*` until the ESP32 variant and physical connections are checked. The real runtime source remains `serial`; demo mode must be selected explicitly.
 
+## Run the dashboard on the Mac
+
+To inspect the interface with clearly labeled generated data while the R4 is being reimaged:
+
+```bash
+.venv/bin/python scripts/run_dashboard.py --demo
+```
+
+Then open <http://127.0.0.1:8000>. A full-width warning identifies demo mode, and the header says `DEMO / GENERATED`; this is never evidence that an ESP32 is connected.
+
+For the real path, set `SERIAL_PORT` in the ignored `.env` file to the ESP32 device and omit `--demo`:
+
+```bash
+.venv/bin/python scripts/run_dashboard.py
+```
+
+The default bind is loopback-only. After transfer to the R4, normal remote access will use an SSH tunnel from the Mac:
+
+```bash
+ssh -L 8000:127.0.0.1:8000 team11@R4_IP_ADDRESS
+```
+
+An explicit `--host 0.0.0.0` bind is reserved for a trusted local network and is not the default.
+
 ### Sensor-source safety
 
 - `SENSOR_SOURCE=serial` is the default and requires a real `SERIAL_PORT`.

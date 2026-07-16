@@ -6,7 +6,7 @@
 
 **Architecture:** The ESP32 emits versioned newline-delimited JSON over USB serial. A small Python package on the R4 owns validation, calibration, recordings, features, inference confirmation, and a broadcast sensor hub. FastAPI serves an offline static dashboard and streams state through a WebSocket.
 
-**Tech Stack:** ESP32 Arduino framework, Python 3.11, PySerial, NumPy, scikit-learn, joblib, FastAPI, Uvicorn, plain HTML/CSS/JavaScript, pytest.
+**Tech Stack:** ESP32 Arduino framework, Python 3.11, PySerial, NumPy, scikit-learn, joblib, FastAPI, Uvicorn with an explicit WebSocket transport, plain HTML/CSS/JavaScript, pytest.
 
 ---
 
@@ -222,7 +222,7 @@ Run `python -m pytest tests/test_web.py -v`.
 
 **Step 3: Implement minimally**
 
-Create the in-process state hub, application factory, WebSocket endpoint, static mount, and serial-by-default dashboard command with explicit `--demo` mode. Bind to loopback by default; document an SSH tunnel for normal R4 access and make any LAN-wide bind explicit.
+Create the in-process state hub, application factory, WebSocket endpoint, static mount, and serial-by-default dashboard command with explicit `--demo` mode. Declare a WebSocket server backend directly because Starlette's in-process test client does not prove that Uvicorn can perform a real network upgrade. Bind to loopback by default; document an SSH tunnel for normal R4 access and make any LAN-wide bind explicit.
 
 **Step 4: Verify GREEN**
 
@@ -234,10 +234,10 @@ Run focused and full tests.
 
 **Files:**
 - Create: `tests/test_static_dashboard.py`
-- Create: `static/index.html`
-- Create: `static/styles.css`
-- Create: `static/app.js`
-- Create: `static/vendor/README.md`
+- Create: `src/asl_glove/static/index.html`
+- Create: `src/asl_glove/static/styles.css`
+- Create: `src/asl_glove/static/app.js`
+- Modify: `pyproject.toml`
 
 **Step 1: Write failing tests**
 
@@ -249,7 +249,7 @@ Run `python -m pytest tests/test_static_dashboard.py -v`.
 
 **Step 3: Implement minimally**
 
-Build the split-pane lab console with semantic HTML, responsive CSS, accessible focus states, Canvas traces, WebSocket reconnect behavior, packet-rate/status display, and reduced-motion support.
+Build the split-pane lab console with semantic HTML, responsive CSS, accessible focus states, Canvas traces, WebSocket reconnect behavior, packet-rate/status display, and reduced-motion support. Package every asset inside `asl_glove` so a non-editable wheel install serves the same offline interface as the source checkout.
 
 **Step 4: Verify GREEN**
 

@@ -119,6 +119,7 @@ class SerialSensorSource:
     source_name = "serial"
     is_simulated = False
     sample_interval_s = 0.0
+    idle_interval_s = 0.05
 
     def __init__(
         self,
@@ -227,6 +228,7 @@ class DemoSensorSource:
     source_name = "demo"
     is_simulated = True
     sample_interval_s = 0.02
+    idle_interval_s = 0.05
 
     def __init__(
         self,

@@ -16,7 +16,11 @@ dependencies = [
   "pyserial>=3.5,<4",
   "scikit-learn>=1.5,<2",
   "uvicorn>=0.30,<1",
+  "websockets>=13,<16",
 ]
+
+[project.scripts]
+asl-glove-dashboard = "asl_glove.launcher:main"
 
 [project.optional-dependencies]
 dev = [
@@ -27,6 +31,9 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+asl_glove = ["static/*"]
 
 [tool.pytest.ini_options]
 addopts = "-ra --strict-markers"

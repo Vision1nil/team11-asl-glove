@@ -41,14 +41,14 @@ This board is ordered by dependency. A checked software task still requires the 
 
 ## Phase 4: local service and dashboard
 
-- [ ] Implement the in-process state hub, health/status API, and WebSocket stream.
-- [ ] Build the offline dashboard with five live traces, connection truth, calibration/collection state, and prediction state.
-- [ ] Verify desktop and narrow layouts, keyboard focus, reduced motion, reconnects, and zero CDN requests.
-- [ ] Keep demo mode visibly labeled and impossible to confuse with a connected ESP32.
+- [x] Implement the in-process state hub, health/status API, and WebSocket stream.
+- [x] Build the offline dashboard with five live traces, connection truth, calibration/collection state, and prediction state.
+- [x] Verify desktop and narrow layouts, keyboard focus, reduced motion, reconnects, and zero CDN requests.
+- [x] Keep demo mode visibly labeled and impossible to confuse with a connected ESP32.
 
 ## Checkpoint A: hardware-to-dashboard foundation
 
-- [ ] Full Python test suite, Ruff checks, and dashboard contract tests pass locally.
+- [x] Full Python test suite, Ruff checks, and dashboard contract tests pass locally.
 - [ ] App installs in a clean R4 virtual environment.
 - [ ] R4 health endpoint and dashboard load from the Mac through an SSH tunnel.
 - [ ] Use a loopback bind plus SSH tunnel by default; expose a LAN bind only as an explicit trusted-network choice.
