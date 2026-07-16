@@ -19,7 +19,7 @@ This board is ordered by dependency. A checked software task still requires the 
 - [x] Add Python packaging, developer tooling, README, and reproducible install commands.
 - [x] Add tracked `.env.example` and ignored `.env` with blank five-finger ADC pin placeholders.
 - [x] Reject partial, duplicate, or invalid real pin configuration.
-- [x] Make `serial` the default source and require an explicit flag for demo/replay.
+- [x] Make `serial` the default source and require an explicit setting for demo mode.
 - [ ] Create immutable raw-data, calibration, model, report, and test-fixture boundaries.
 
 ## Phase 2: ESP32 and wire contract
@@ -33,7 +33,7 @@ This board is ordered by dependency. A checked software task still requires the 
 
 ## Phase 3: R4 data foundation
 
-- [ ] Implement real serial ingestion, reconnect/backoff, malformed-line counts, sequence gaps, and stale detection.
+- [x] Implement real serial ingestion, reconnect/backoff, malformed-line counts, sequence gaps, rollover/restart handling, and host-clock stale detection.
 - [x] Implement direction-safe calibration with minimum-span validation and stable profile IDs.
 - [x] Store complete immutable recordings with session, label, calibration, timestamps, and raw rows.
 - [x] Extract named recording-level features and reject too-short/transition-heavy windows.

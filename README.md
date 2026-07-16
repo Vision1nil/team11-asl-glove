@@ -31,6 +31,14 @@ cp .env.example .env
 
 Do not fill in `FLEX_PIN_*` until the ESP32 variant and physical connections are checked. The real runtime source remains `serial`; demo mode must be selected explicitly.
 
+### Sensor-source safety
+
+- `SENSOR_SOURCE=serial` is the default and requires a real `SERIAL_PORT`.
+- Serial open/read failures remain serial failures; they never fall back to generated data.
+- Reconnects use bounded backoff, and disconnect/stale state remains visible to downstream services.
+- `SENSOR_SOURCE=demo` is deterministic development data and must be selected explicitly.
+- On the R4, prefer the stable `/dev/serial/by-id/...` device path once the ESP32 is attached.
+
 ## Project records
 
 - [Design](docs/plans/2026-07-15-esp32-r4-dashboard-design.md)
