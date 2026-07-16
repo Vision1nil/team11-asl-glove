@@ -49,3 +49,5 @@ Pin numbers are deliberately not transmitted. They are firmware build configurat
 ## Contract fixture
 
 `tests/test_protocol.py` contains the representative firmware line shown above. Any firmware change that alters the schema, field names, channel order, ADC range, or framing must update the protocol version and its tests before deployment.
+
+The matching Arduino sketch is `firmware/flex_reader/flex_reader.ino`. Its checked `config.example.h` keeps all GPIO values at `-1`; a local ignored `config.h` and an exact board FQBN are required before compilation. Until the physical ESP32 variant is identified, firmware compilation remains an explicit hardware checkpoint rather than a claimed pass.

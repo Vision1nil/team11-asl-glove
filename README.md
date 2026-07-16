@@ -14,6 +14,8 @@ The software is being built and tested locally on the Mac. The original R4 micro
 
 ESP32 ADC pins are intentionally blank until the exact board and wiring are physically verified. Simulation is available only through an explicit development flag and never silently replaces the real serial source.
 
+The ESP32 sketch is scaffolded under `firmware/flex_reader`. Arduino IDE and its bundled CLI are present on the Mac, but the Espressif core is not installed and the exact ESP32 board target and ADC1 pins remain hardware checkpoints, so the firmware has not been compiled or flashed yet.
+
 ## Local setup
 
 ```bash
@@ -68,5 +70,6 @@ An explicit `--host 0.0.0.0` bind is reserved for a trusted local network and is
 - [Design](docs/plans/2026-07-15-esp32-r4-dashboard-design.md)
 - [Implementation plan](docs/plans/2026-07-15-esp32-r4-dashboard-implementation.md)
 - [Task board](docs/TASKS.md)
+- [ESP32 firmware setup](firmware/README.md)
 
 Raw sensor recordings, local calibration profiles, generated models, `.env`, and secrets are excluded from Git.

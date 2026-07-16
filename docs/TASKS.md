@@ -27,8 +27,8 @@ This board is ordered by dependency. A checked software task still requires the 
 - [x] Define versioned newline-delimited JSON packets and actionable validation errors.
 - [x] Add representative firmware packet fixtures to Python contract tests.
 - [x] Define `boot_id`, unsigned 32-bit counter bounds, rollover semantics, and recording restart boundaries.
-- [ ] Scaffold non-blocking 50 Hz ESP32 firmware with configurable ADC1 pins and 115200 baud output.
-- [ ] Compile for the exact ESP32 FQBN after the board is physically identified.
+- [x] Scaffold non-blocking 50 Hz ESP32 firmware with configurable ADC1 pins and 115200 baud output.
+- [ ] Identify the exact board, install its Espressif Arduino core, and compile for the exact ESP32 FQBN.
 - [ ] Flash and prove all five ADC channels change independently after wiring.
 
 ## Phase 3: R4 data foundation

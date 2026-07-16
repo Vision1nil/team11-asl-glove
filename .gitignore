@@ -26,6 +26,7 @@ reports/**
 config.local.json
 
 # Embedded build output
+firmware/**/config.h
 firmware/**/build/
 firmware/**/.pio/
 

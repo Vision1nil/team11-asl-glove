@@ -1,0 +1,76 @@
+from pathlib import Path
+
+FIRMWARE_ROOT = Path(__file__).parents[1] / "firmware"
+SKETCH = FIRMWARE_ROOT / "flex_reader" / "flex_reader.ino"
+CONFIG_EXAMPLE = FIRMWARE_ROOT / "flex_reader" / "config.example.h"
+GITIGNORE = Path(__file__).parents[1] / ".gitignore"
+
+
+def read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def assert_in_order(text: str, tokens: tuple[str, ...]) -> None:
+    positions = [text.index(token) for token in tokens]
+    assert positions == sorted(positions)
+
+
+def test_firmware_keeps_all_board_specific_pins_unconfigured() -> None:
+    config = read(CONFIG_EXAMPLE)
+
+    for name in ("THUMB", "INDEX", "MIDDLE", "RING", "PINKY"):
+        assert f"#define FLEX_PIN_{name} -1" in config
+
+    sketch = read(SKETCH)
+    assert '#include "config.h"' in sketch
+    assert "All five flex sensor pin macros must be defined" in sketch
+    assert "Flex sensor pins are not configured" in sketch
+    assert "Flex sensor pins must be unique" in sketch
+    assert "firmware/**/config.h" in read(GITIGNORE)
+
+
+def test_firmware_emits_the_version_one_wire_contract() -> None:
+    sketch = read(SKETCH)
+    emitter = sketch[sketch.index("Serial.printf(") : sketch.index("sequence += 1;")]
+
+    assert "Serial.begin(115200)" in sketch
+    assert "analogReadResolution(12)" in sketch
+    assert "esp_random()" in sketch
+    assert "SAMPLE_PERIOD_MS = 20" in sketch
+    assert "schema_version" in sketch
+    assert "boot_id" in sketch
+    assert "sequence" in sketch
+    assert "timestamp_ms" in sketch
+    assert '"flex"' in sketch
+    assert "Serial.printf" in sketch
+    assert sketch.count("Serial.printf") == 1
+    assert "Serial.println" not in sketch
+    assert_in_order(
+        emitter,
+        ("schema_version", "boot_id", "sequence", "timestamp_ms", "flex"),
+    )
+    assert_in_order(
+        emitter,
+        (
+            "\n      boot_id,",
+            "\n      sequence,",
+            "\n      timestamp_ms,",
+            "\n      flex[0],",
+            "\n      flex[1],",
+            "\n      flex[2],",
+            "\n      flex[3],",
+            "\n      flex[4]",
+        ),
+    )
+
+
+def test_firmware_is_non_blocking_and_has_fixed_channel_order() -> None:
+    sketch = read(SKETCH)
+
+    assert "delay(" not in sketch
+    assert "yield();" in sketch
+    assert "String" not in sketch
+    assert (
+        "FLEX_PIN_THUMB, FLEX_PIN_INDEX, FLEX_PIN_MIDDLE, FLEX_PIN_RING, FLEX_PIN_PINKY" in sketch
+    )
+    assert "static_cast<int32_t>(now - next_sample_ms)" in sketch
