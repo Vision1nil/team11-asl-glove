@@ -1,0 +1,28 @@
+.DS_Store
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local sensor recordings and generated model artifacts
+data/raw/**
+!data/raw/.gitkeep
+data/calibration/*.json
+!data/calibration/.gitkeep
+models/*.joblib
+models/*.json
+!models/.gitkeep
+
+# Local configuration and secrets
+.env
+config.local.json
+
+# Embedded build output
+firmware/**/build/
+firmware/**/.pio/
+
+# Isolated feature worktrees
+.worktrees/
