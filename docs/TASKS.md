@@ -34,8 +34,8 @@ This board is ordered by dependency. A checked software task still requires the 
 
 - [ ] Implement real serial ingestion, reconnect/backoff, malformed-line counts, sequence gaps, and stale detection.
 - [x] Implement direction-safe calibration with minimum-span validation and stable profile IDs.
-- [ ] Store complete immutable recordings with session, label, calibration, timestamps, and raw rows.
-- [ ] Extract named recording-level features and reject too-short/transition-heavy windows.
+- [x] Store complete immutable recordings with session, label, calibration, timestamps, and raw rows.
+- [x] Extract named recording-level features and reject too-short/transition-heavy windows.
 - [ ] Add thin inspect, calibrate, and collect commands.
 
 ## Phase 4: local service and dashboard
