@@ -24,8 +24,8 @@ This board is ordered by dependency. A checked software task still requires the 
 
 ## Phase 2: ESP32 and wire contract
 
-- [ ] Define versioned newline-delimited JSON packets and actionable validation errors.
-- [ ] Add representative firmware packet fixtures to Python contract tests.
+- [x] Define versioned newline-delimited JSON packets and actionable validation errors.
+- [x] Add representative firmware packet fixtures to Python contract tests.
 - [ ] Scaffold non-blocking 50 Hz ESP32 firmware with configurable ADC1 pins and 115200 baud output.
 - [ ] Compile for the exact ESP32 FQBN after the board is physically identified.
 - [ ] Flash and prove all five ADC channels change independently after wiring.
