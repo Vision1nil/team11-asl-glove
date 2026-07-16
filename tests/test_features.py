@@ -22,6 +22,7 @@ def make_recording(
     packets = tuple(
         SensorPacket(
             schema_version=1,
+            boot_id=7,
             sequence=index,
             timestamp_ms=index * 20,
             flex=value,

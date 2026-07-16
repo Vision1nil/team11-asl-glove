@@ -72,7 +72,7 @@ Run `python -m pytest tests/test_protocol.py -v`. Expect import or symbol failur
 
 **Step 3: Implement minimally**
 
-Create immutable `SensorPacket` and `parse_sensor_packet(line)` behavior with five integer flex values in the ESP32 12-bit range, non-negative sequence/timestamp fields, and actionable errors.
+Create immutable `SensorPacket` and `parse_sensor_packet(line)` behavior with a startup `boot_id`, five integer flex values in the ESP32 12-bit range, unsigned 32-bit sequence/timestamp fields, and actionable errors.
 
 **Step 4: Verify GREEN**
 
@@ -139,7 +139,7 @@ Run focused and full tests.
 
 **Step 1: Write failing tests**
 
-Verify that the requested test session is excluded from training, KNN and Random Forest use the same split, metrics include per-class values and confusion matrix, the winner is selected by an explicit rule, artifact metadata contains schema/features/labels/model type, and an untrusted or mismatched artifact is rejected.
+Verify that the requested test session is excluded from training, KNN and Random Forest use the same split, metrics include per-class values and confusion matrix, the winner is selected by an explicit rule, artifact metadata contains schema/features/labels/model type/library versions, and path trust plus the sidecar hash are checked before any joblib deserialization. An untrusted, mismatched, or tampered artifact must be rejected without calling `joblib.load`.
 
 **Step 2: Verify RED**
 
@@ -188,7 +188,7 @@ Run focused and full tests.
 
 **Step 1: Write failing tests**
 
-Cover line parsing, malformed-line counters, sequence gaps, stale-state detection, clean close, and an explicitly named deterministic demo source.
+Cover line parsing, malformed-line counters, sequence gaps, counter rollover, `boot_id` restart handling, stale-state detection from host receive time, clean close, and an explicitly named deterministic demo source.
 
 **Step 2: Verify RED**
 
@@ -222,7 +222,7 @@ Run `python -m pytest tests/test_web.py -v`.
 
 **Step 3: Implement minimally**
 
-Create the in-process state hub, application factory, WebSocket endpoint, static mount, and serial-by-default dashboard command with explicit `--demo` mode.
+Create the in-process state hub, application factory, WebSocket endpoint, static mount, and serial-by-default dashboard command with explicit `--demo` mode. Bind to loopback by default; document an SSH tunnel for normal R4 access and make any LAN-wide bind explicit.
 
 **Step 4: Verify GREEN**
 
@@ -274,7 +274,7 @@ Add a representative output line and watch the focused test fail if its contract
 
 **Step 2: Implement firmware**
 
-Use configurable ADC1 pins, 12-bit resolution, 50 Hz scheduling without blocking delays, sequence/timestamp values, and 115200 baud newline JSON.
+Use configurable ADC1 pins, 12-bit resolution, 50 Hz scheduling without blocking delays, a startup `boot_id`, unsigned 32-bit sequence/timestamp values, and 115200 baud newline JSON.
 
 **Step 3: Verify contract tests**
 

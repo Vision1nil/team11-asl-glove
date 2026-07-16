@@ -24,13 +24,13 @@ def test_blank_pin_placeholders_are_allowed_but_not_operational() -> None:
 
     assert settings.flex_pins is None
     with pytest.raises(SettingsError, match="five FLEX_PIN"):
-        settings.require_flex_pins()
+        settings.require_configured_flex_pins()
 
 
-def test_all_five_pin_values_form_an_ordered_unique_tuple() -> None:
+def test_all_five_configured_pin_values_form_an_ordered_unique_tuple() -> None:
     settings = Settings.from_mapping(PIN_VALUES)
 
-    assert settings.require_flex_pins() == (36, 39, 34, 35, 32)
+    assert settings.require_configured_flex_pins() == (36, 39, 34, 35, 32)
 
 
 def test_partial_pin_configuration_is_rejected() -> None:

@@ -176,6 +176,7 @@ class CalibrationProfile:
 
 @dataclass(frozen=True, slots=True)
 class NormalizedSample:
+    boot_id: int
     sequence: int
     timestamp_ms: int
     flex: tuple[float, float, float, float, float]
@@ -186,6 +187,7 @@ def normalize_packet(packet: SensorPacket, profile: CalibrationProfile) -> Norma
     if packet.schema_version != SCHEMA_VERSION:
         raise CalibrationError(f"Cannot normalize sensor schema {packet.schema_version}")
     return NormalizedSample(
+        boot_id=packet.boot_id,
         sequence=packet.sequence,
         timestamp_ms=packet.timestamp_ms,
         flex=profile.normalize(packet.flex),

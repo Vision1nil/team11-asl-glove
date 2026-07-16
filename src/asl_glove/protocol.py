@@ -9,8 +9,9 @@ SCHEMA_VERSION = 1
 ADC_MIN = 0
 ADC_MAX = 4095
 MAX_WIRE_BYTES = 512
+UINT32_MAX = 4_294_967_295
 FLEX_CHANNELS = ("thumb", "index", "middle", "ring", "pinky")
-REQUIRED_FIELDS = ("schema_version", "sequence", "timestamp_ms", "flex")
+REQUIRED_FIELDS = ("schema_version", "boot_id", "sequence", "timestamp_ms", "flex")
 
 
 class SensorPacketError(ValueError):
@@ -20,6 +21,7 @@ class SensorPacketError(ValueError):
 @dataclass(frozen=True, slots=True)
 class SensorPacket:
     schema_version: int
+    boot_id: int
     sequence: int
     timestamp_ms: int
     flex: tuple[int, int, int, int, int]
@@ -39,10 +41,10 @@ def _decode_line(line: str | bytes) -> str:
     return line
 
 
-def _non_negative_integer(payload: dict[str, object], field: str) -> int:
+def _uint32_integer(payload: dict[str, object], field: str) -> int:
     value = payload[field]
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise SensorPacketError(f"{field} must be a non-negative integer")
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= UINT32_MAX:
+        raise SensorPacketError(f"{field} must be an integer from 0 to {UINT32_MAX}")
     return value
 
 
@@ -67,8 +69,9 @@ def parse_sensor_packet(line: str | bytes) -> SensorPacket:
     if schema_version != SCHEMA_VERSION:
         raise SensorPacketError(f"Unsupported schema_version {schema_version}")
 
-    sequence = _non_negative_integer(payload, "sequence")
-    timestamp_ms = _non_negative_integer(payload, "timestamp_ms")
+    boot_id = _uint32_integer(payload, "boot_id")
+    sequence = _uint32_integer(payload, "sequence")
+    timestamp_ms = _uint32_integer(payload, "timestamp_ms")
 
     raw_flex = payload["flex"]
     if not isinstance(raw_flex, list) or len(raw_flex) != len(FLEX_CHANNELS):
@@ -82,6 +85,7 @@ def parse_sensor_packet(line: str | bytes) -> SensorPacket:
 
     return SensorPacket(
         schema_version=schema_version,
+        boot_id=boot_id,
         sequence=sequence,
         timestamp_ms=timestamp_ms,
         flex=(flex[0], flex[1], flex[2], flex[3], flex[4]),

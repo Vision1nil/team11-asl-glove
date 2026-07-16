@@ -23,7 +23,7 @@ def make_profile() -> CalibrationProfile:
 
 
 def make_packet(flex: tuple[int, int, int, int, int]) -> SensorPacket:
-    return SensorPacket(schema_version=1, sequence=9, timestamp_ms=250, flex=flex)
+    return SensorPacket(schema_version=1, boot_id=7, sequence=9, timestamp_ms=250, flex=flex)
 
 
 def test_increasing_and_decreasing_sensors_normalize_in_bend_direction() -> None:
@@ -46,6 +46,7 @@ def test_normalized_packet_preserves_transport_identity() -> None:
 
     sample = normalize_packet(packet, make_profile())
 
+    assert sample.boot_id == 7
     assert sample.sequence == 9
     assert sample.timestamp_ms == 250
     assert sample.flex == pytest.approx((0.5, 0.5, 0.5, 0.5, 0.5))

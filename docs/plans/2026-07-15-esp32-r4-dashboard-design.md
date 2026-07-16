@@ -72,10 +72,10 @@ The firmware uses five configurable ADC1-capable pins, a 12-bit ADC reading, a 5
 Each serial line is one compact JSON object:
 
 ```json
-{"schema_version":1,"sequence":4382,"timestamp_ms":87640,"flex":[432,618,502,711,355]}
+{"schema_version":1,"boot_id":305419896,"sequence":4382,"timestamp_ms":87640,"flex":[432,618,502,711,355]}
 ```
 
-The ESP32 performs stable sampling only. It does not normalize values, assign labels, train a model, or run inference. Keeping those behaviors on the R4 prevents firmware and model behavior from drifting apart.
+The ESP32 generates a 32-bit `boot_id` once at startup and includes it in every packet. `sequence` and `timestamp_ms` are also unsigned 32-bit values. A changed `boot_id` tells the R4 to reset transport baselines and end any active recording; unchanged counters use modulo arithmetic at rollover. The ESP32 otherwise performs stable sampling only. It does not normalize values, assign labels, train a model, or run inference. Keeping those behaviors on the R4 prevents firmware and model behavior from drifting apart.
 
 ## Calibration and data collection
 
@@ -97,6 +97,8 @@ K-nearest neighbors and Random Forest are both baselines, not preselected winner
 
 Any confidence-like output is treated as a model score, not a guaranteed calibrated probability. For KNN it is the neighbor vote fraction; for Random Forest it is the tree vote fraction returned by `predict_proba`. The initial `0.80` threshold is configurable and must be validated on held-out sessions. The runtime maintains a rolling window, predicts at a fixed interval, requires repeated agreement, applies a cooldown, and requires neutral before the same class can be confirmed again.
 
+Python, NumPy, scikit-learn, and joblib versions are locked before a Mac-trained artifact is transferred to the R4, and those versions are recorded in the artifact manifest. Joblib is pickle-backed: only project-owned model paths are eligible, and a sidecar SHA-256 plus manifest is checked before `joblib.load`. An unknown or untrusted artifact is rejected without deserializing it.
+
 The document's one-second response target is tight: a 0.5-second filled window plus five predictions spaced 100 ms apart consumes roughly 0.9 seconds before rendering and transport overhead. The implementation records end-to-end latency and keeps confirmation count configurable instead of promising that timing in advance.
 
 ## Dashboard design
@@ -104,6 +106,8 @@ The document's one-second response target is tight: a 0.5-second filled window p
 The dashboard is a compact lab instrument, not a marketing page. A white/off-white workspace uses a dark ink frame, thin dividers, restrained cobalt for active data, and amber only for attention. Status is expressed through text, rules, and small square markers rather than bright red/green fills or pill badges.
 
 The main pane shows five live normalized traces and current raw values. A narrower control rail contains connection state, packet rate, calibration state, collection label/session/count, and model state. The prediction area shows candidate, score, stability progress, confirmed output, cooldown, and neutral-reset state. The layout collapses to a single column on a phone. It uses locally bundled assets only and respects reduced-motion preferences.
+
+Development and default R4 serving bind to `127.0.0.1`. Mac access uses an SSH tunnel by default, which enables remote viewing without exposing an unauthenticated dashboard to the campus network. Binding to `0.0.0.0` is a separate, visible deployment choice allowed only on a trusted or restricted network.
 
 ## Errors and recovery
 

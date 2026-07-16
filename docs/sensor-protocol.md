@@ -13,14 +13,15 @@ The ESP32 sends sensor observations only. It does not normalize, label, train, i
 ## Version 1 packet
 
 ```json
-{"schema_version":1,"sequence":4382,"timestamp_ms":87640,"flex":[432,618,502,711,355]}
+{"schema_version":1,"boot_id":305419896,"sequence":4382,"timestamp_ms":87640,"flex":[432,618,502,711,355]}
 ```
 
 | Field | Type | Rule |
 | --- | --- | --- |
 | `schema_version` | integer | Must be `1`. |
-| `sequence` | non-negative integer | Increments once per emitted packet. Used to detect gaps. |
-| `timestamp_ms` | non-negative integer | ESP32 monotonic milliseconds, not wall-clock time. |
+| `boot_id` | unsigned 32-bit integer | Generated once during ESP32 startup and unchanged until the next reboot. |
+| `sequence` | unsigned 32-bit integer | Increments once per emitted packet and wraps modulo 2^32. Used to detect gaps. |
+| `timestamp_ms` | unsigned 32-bit integer | ESP32 monotonic milliseconds, not wall-clock time; wraps modulo 2^32. |
 | `flex` | array of five integers | Each value is a raw 12-bit ADC reading from `0` through `4095`. |
 
 The `flex` channel order is fixed:
@@ -40,7 +41,10 @@ Pin numbers are deliberately not transmitted. They are firmware build configurat
 - Unsupported schema versions are rejected rather than guessed.
 - JSON booleans are not accepted as integers.
 - Malformed packets are counted and surfaced by the R4 source; one bad line must not crash the stream.
-- Sequence gaps and stale timestamps are transport health signals, not sensor values.
+- A changed `boot_id` means the ESP32 restarted. The R4 resets its sequence/timestamp baselines and ends any active recording rather than counting the restart as packet loss.
+- With an unchanged `boot_id`, sequence and timestamp differences are computed modulo 2^32 so normal counter rollover is not mistaken for a reboot.
+- Sequence gaps and stale host receive time are transport health signals, not sensor values.
+- One recording cannot span two `boot_id` values.
 
 ## Contract fixture
 

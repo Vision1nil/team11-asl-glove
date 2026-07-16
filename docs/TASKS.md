@@ -26,6 +26,7 @@ This board is ordered by dependency. A checked software task still requires the 
 
 - [x] Define versioned newline-delimited JSON packets and actionable validation errors.
 - [x] Add representative firmware packet fixtures to Python contract tests.
+- [x] Define `boot_id`, unsigned 32-bit counter bounds, rollover semantics, and recording restart boundaries.
 - [ ] Scaffold non-blocking 50 Hz ESP32 firmware with configurable ADC1 pins and 115200 baud output.
 - [ ] Compile for the exact ESP32 FQBN after the board is physically identified.
 - [ ] Flash and prove all five ADC channels change independently after wiring.
@@ -49,7 +50,8 @@ This board is ordered by dependency. A checked software task still requires the 
 
 - [ ] Full Python test suite, Ruff checks, and dashboard contract tests pass locally.
 - [ ] App installs in a clean R4 virtual environment.
-- [ ] R4 health endpoint and dashboard load over the local network.
+- [ ] R4 health endpoint and dashboard load from the Mac through an SSH tunnel.
+- [ ] Use a loopback bind plus SSH tunnel by default; expose a LAN bind only as an explicit trusted-network choice.
 - [ ] With hardware attached: firmware compiles/flashes and real serial packets reach the R4 dashboard.
 - [ ] Without hardware attached: the missing device is reported honestly and the remaining hardware proof is listed.
 
@@ -61,6 +63,8 @@ This board is ordered by dependency. A checked software task still requires the 
 - [ ] Compare KNN and Random Forest on identical held-out sessions.
 - [ ] Report per-class metrics, macro F1, confusion matrix, neutral false activations, size, and R4 latency.
 - [ ] Save the selected model with schema, features, labels, calibration contract, and decision metadata.
+- [ ] Lock Python/NumPy/scikit-learn/joblib versions for Mac-to-R4 artifact compatibility.
+- [ ] Verify an owned-path manifest and SHA-256 before any joblib deserialization.
 - [ ] Implement score threshold, consecutive agreement, cooldown, neutral reset, and single-fire behavior.
 
 ## Checkpoint B: recognition baseline

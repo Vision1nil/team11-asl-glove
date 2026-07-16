@@ -13,7 +13,7 @@ from asl_glove.protocol import FLEX_CHANNELS, SensorPacket, SensorPacketError, p
 
 RECORDING_SCHEMA_VERSION = 1
 RECORDING_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-CSV_FIELDS = ("sequence", "timestamp_ms", *FLEX_CHANNELS)
+CSV_FIELDS = ("boot_id", "sequence", "timestamp_ms", *FLEX_CHANNELS)
 
 
 class RecordingError(ValueError):
@@ -45,6 +45,10 @@ class Recording:
         if not self.packets:
             raise RecordingError("A recording requires at least one packet")
 
+        boot_id = self.packets[0].boot_id
+        if any(packet.boot_id != boot_id for packet in self.packets[1:]):
+            raise RecordingError("A recording cannot span more than one ESP32 boot_id")
+
         for previous, current in zip(self.packets, self.packets[1:], strict=False):
             if current.sequence <= previous.sequence:
                 raise RecordingError("Packet sequence must be strictly increasing")
@@ -60,6 +64,7 @@ class Recording:
             "calibration_id": self.calibration_id,
             "started_at": self.started_at.isoformat(),
             "sample_count": len(self.packets),
+            "boot_id": self.packets[0].boot_id,
             "first_sequence": self.packets[0].sequence,
             "last_sequence": self.packets[-1].sequence,
             "duration_ms": self.packets[-1].timestamp_ms - self.packets[0].timestamp_ms,
@@ -86,6 +91,7 @@ def save_recording(recording: Recording, root: str | Path) -> Path:
         for packet in recording.packets:
             writer.writerow(
                 {
+                    "boot_id": packet.boot_id,
                     "sequence": packet.sequence,
                     "timestamp_ms": packet.timestamp_ms,
                     **dict(zip(FLEX_CHANNELS, packet.flex, strict=True)),
@@ -120,6 +126,7 @@ def _read_packets(path: Path) -> tuple[SensorPacket, ...]:
                 try:
                     payload = {
                         "schema_version": 1,
+                        "boot_id": int(row["boot_id"]),
                         "sequence": int(row["sequence"]),
                         "timestamp_ms": int(row["timestamp_ms"]),
                         "flex": [int(row[channel]) for channel in FLEX_CHANNELS],

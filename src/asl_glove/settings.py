@@ -90,8 +90,8 @@ class Settings:
             web_port=web_port,
         )
 
-    def require_flex_pins(self) -> tuple[int, int, int, int, int]:
-        """Return verified pin values or stop a firmware operation clearly."""
+    def require_configured_flex_pins(self) -> tuple[int, int, int, int, int]:
+        """Return complete configured values; board validation remains a firmware step."""
         if self.flex_pins is None:
             raise SettingsError(
                 "Configure all five FLEX_PIN_* values after the ESP32 wiring is verified"

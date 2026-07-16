@@ -15,9 +15,10 @@ from asl_glove.recordings import (
 )
 
 
-def packet(sequence: int, timestamp_ms: int, offset: int = 0) -> SensorPacket:
+def packet(sequence: int, timestamp_ms: int, offset: int = 0, *, boot_id: int = 7) -> SensorPacket:
     return SensorPacket(
         schema_version=1,
+        boot_id=boot_id,
         sequence=sequence,
         timestamp_ms=timestamp_ms,
         flex=(100 + offset, 200 + offset, 300 + offset, 400 + offset, 500 + offset),
@@ -51,12 +52,14 @@ def test_save_writes_sidecar_metadata_and_unmodified_raw_csv(tmp_path: Path) -> 
         "calibration_id": "calibration-1234",
         "started_at": "2026-07-16T20:00:00+00:00",
         "sample_count": 3,
+        "boot_id": 7,
         "first_sequence": 10,
         "last_sequence": 12,
         "duration_ms": 40,
         "channels": ["thumb", "index", "middle", "ring", "pinky"],
     }
     assert rows[0] == {
+        "boot_id": "7",
         "sequence": "10",
         "timestamp_ms": "100",
         "thumb": "100",
@@ -133,6 +136,20 @@ def test_packets_must_remain_in_capture_order() -> None:
             calibration_id=base.calibration_id,
             started_at=base.started_at,
             packets=(packet(10, 100), packet(9, 120)),
+        )
+
+
+def test_recording_cannot_span_an_esp32_reboot() -> None:
+    base = recording()
+
+    with pytest.raises(RecordingError, match="boot_id"):
+        Recording(
+            recording_id=base.recording_id,
+            session_id=base.session_id,
+            label=base.label,
+            calibration_id=base.calibration_id,
+            started_at=base.started_at,
+            packets=(packet(10, 100, boot_id=7), packet(11, 120, boot_id=8)),
         )
 
 
