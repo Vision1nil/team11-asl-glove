@@ -11,13 +11,17 @@ Build the Friday prototype as a complete vertical slice: five flex sensors are s
 - Friday inputs: five flex sensors only.
 - Primary transport: ESP32 USB serial to an R4 USB port.
 - Primary output: live dashboard plus terminal logs.
-- Model: recording-level summary features with a Random Forest baseline.
+- Model: compare K-nearest neighbors and Random Forest on held-out recording sessions, then select from measured macro F1, false activations, and latency.
 - Website: FastAPI, WebSocket, and plain offline HTML/CSS/JavaScript.
 - Deferred: IMU, 3D mapping, distance, microphone, speech-to-text, React, cloud hosting, and automatic retraining.
 
 ## Current hardware state
 
-The R4's USB-C cable currently supplies power but does not expose a macOS USB gadget network interface. A host named `raspberrypi.local` is reachable over the campus network, but the existing Mac SSH key is not authorized and its current host key differs from the saved entry. The ESP32 is not currently enumerated on the Mac. Local scaffolding and automated tests can proceed; flashing and R4 deployment require the hardware to be attached and authenticated.
+The R4 is confirmed as a Raspberry Pi 4 Model B Rev 1.5 with 8 GB RAM, Raspberry Pi OS/Debian Bookworm 12 (`aarch64`), Python 3.11, Git, systemd, and roughly 49 GB free. Key-based SSH access works as `team11@10.103.209.114`, the `team11` user is already in the `dialout` group, and Raspberry Pi Connect remains available as a recovery path. No ESP32 serial device was attached during the audit, so its exact board variant, USB serial device name, ADC pins, flex-sensor resistances, and voltage-divider wiring are still unverified hardware inputs.
+
+The same audit found an EXT4 bad block-bitmap checksum on `/dev/mmcblk0p2`; `fstrim` failed with `Structure needs cleaning`, and systemd is degraded. This is a deployment blocker even though the root filesystem was still mounted read/write. The R4 was shut down cleanly, and the team decided to use a new microSD card, reimage it, and restore Raspberry Pi Connect plus key-based SSH. Until that is complete, development stays local on the Mac and nothing is installed on the R4.
+
+USB-C power to the R4 is not the sensor transport. The ESP32 will connect to one of the R4's USB-A host ports with a data-capable USB cable; that connection supplies the serial stream and may also power the ESP32 during bench testing.
 
 ## Approaches considered
 
@@ -49,7 +53,7 @@ R4 serial reader -> packet validation -> active calibration
           |                         normalized rolling window
           |                                  |
           |                                  v
-          |                         features -> Random Forest
+          |                    features -> selected classifier
           |                                  |
           |                                  v
           |                     confirmation + neutral reset
@@ -63,7 +67,7 @@ local browser dashboard
 
 ## ESP32 firmware contract
 
-The firmware uses five configurable ADC1-capable pins, a 12-bit ADC reading, a 50 Hz sample schedule, and 115200 baud serial output. Pin values must remain configuration constants because “ESP32” describes a board family, not one exact layout.
+The firmware uses five configurable ADC1-capable pins, a 12-bit ADC reading, a 50 Hz sample schedule, and 115200 baud serial output. Pin values must remain unresolved configuration values because “ESP32” describes a board family, not one exact layout. The ignored local `.env` file holds `FLEX_PIN_THUMB`, `FLEX_PIN_INDEX`, `FLEX_PIN_MIDDLE`, `FLEX_PIN_RING`, and `FLEX_PIN_PINKY` as blank placeholders until the board and wiring are inspected. A tracked `.env.example` documents the same contract. Firmware receives the verified values as compile-time definitions; it must not ship with guessed operational defaults.
 
 Each serial line is one compact JSON object:
 
@@ -79,9 +83,19 @@ Calibration stores straight and bent reference values for each named finger. Nor
 
 One labeled recording is one model example. A recording contains metadata plus the complete stable sensor window. Raw readings remain immutable. The first feature vector contains the median and standard deviation of each normalized finger channel. Splits occur by collection session, never by individual sensor row.
 
-## Inference semantics
+## Gill003 reference implementation decision
 
-Random Forest `predict_proba` is treated as a model score, not a guaranteed calibrated probability. The initial `0.80` threshold is configurable and must be validated on held-out sessions. The runtime maintains a rolling window, predicts at a fixed interval, requires repeated agreement, applies a cooldown, and requires neutral before the same class can be confirmed again.
+The public [`Gill003/Smart-Sign-Language-Translator-Glove`](https://github.com/Gill003/Smart-Sign-Language-Translator-Glove) repository is useful as a hardware and interaction reference, not as our software base. It demonstrates five flex voltage dividers, an at-rest label, short-window classification, a vote-based score, and a basic cooldown concept. Those ideas are compatible with this project.
+
+Its architecture is not compatible with our target: it performs collection, KNN inference, and web serving on the ESP32, includes MPU-6050 features, embeds a tiny dataset in firmware, uses fixed calibration divisors and blocking delays, and does not show a held-out evaluation. The repository also has no license, so its code must not be copied. Our implementation keeps the ESP32 as a sampler and places the evolving software on the R4.
+
+The reference project's 1 kOhm divider resistor is not automatically correct for our flex sensors. The fixed resistor must be chosen from the measured unbent sensor resistance and the safe ESP32 ADC voltage range. ADC1-capable pins are preferred; board-specific input-only restrictions, attenuation, and optional input filtering must be verified before soldering.
+
+## Model selection and inference semantics
+
+K-nearest neighbors and Random Forest are both baselines, not preselected winners. Each uses the exact same recording-level split and feature schema. The comparison report includes per-class precision/recall/F1, macro F1, confusion matrix, neutral false-activation rate, artifact size, and R4 inference latency. The selected model and decision reason are saved in artifact metadata.
+
+Any confidence-like output is treated as a model score, not a guaranteed calibrated probability. For KNN it is the neighbor vote fraction; for Random Forest it is the tree vote fraction returned by `predict_proba`. The initial `0.80` threshold is configurable and must be validated on held-out sessions. The runtime maintains a rolling window, predicts at a fixed interval, requires repeated agreement, applies a cooldown, and requires neutral before the same class can be confirmed again.
 
 The document's one-second response target is tight: a 0.5-second filled window plus five predictions spaced 100 ms apart consumes roughly 0.9 seconds before rendering and transport overhead. The implementation records end-to-end latency and keeps confirmation count configurable instead of promising that timing in advance.
 
@@ -109,5 +123,12 @@ The main pane shows five live normalized traces and current raw values. A narrow
 - Normalization covers increasing and decreasing sensor directions.
 - Data is saved as complete recordings with label, session, calibration ID, and raw rows.
 - Training holds out complete sessions and reports per-class metrics and a confusion matrix.
+- KNN and Random Forest are compared on the same held-out sessions before one is selected.
 - Dashboard loads without external network access and shows disconnects honestly.
 - A stable pose is confirmed once, does not repeat while held, and can fire again only after neutral reset.
+
+## Checkpoint A: hardware-to-dashboard foundation
+
+The first deliberate stopping point is reached when the private GitHub repository is connected; the environment and pin contract is documented with unresolved pin placeholders; the ESP32 firmware and versioned serial protocol are scaffolded; serial parsing, calibration, recording boundaries, and explicit source selection are tested; the FastAPI/WebSocket dashboard runs locally; and the same build passes a health/dashboard smoke test on the R4.
+
+Checkpoint A does **not** claim that real flex-sensor recognition works. Pin assignments, resistor choice, live calibration ranges, dataset collection, KNN-versus-Random-Forest results, and the Friday accuracy/latency acceptance test require the physical ESP32 and sensor wiring. Those are the next hardware-dependent phase.

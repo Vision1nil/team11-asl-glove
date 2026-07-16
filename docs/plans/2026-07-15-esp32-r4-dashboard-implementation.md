@@ -1,32 +1,57 @@
 # ESP32 to R4 Dashboard Implementation Plan
 
-> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
+> **Execution rule:** Implement this plan task-by-task with test-driven development and verify each checkpoint before moving on.
 
-**Goal:** Build a reproducible ESP32-to-R4 flex-sensor pipeline with recording, baseline ML inference, and a basic local dashboard.
+**Goal:** Build a reproducible ESP32-to-R4 flex-sensor pipeline with recording, measured KNN-versus-Random-Forest selection, guarded inference, and a basic local dashboard.
 
 **Architecture:** The ESP32 emits versioned newline-delimited JSON over USB serial. A small Python package on the R4 owns validation, calibration, recordings, features, inference confirmation, and a broadcast sensor hub. FastAPI serves an offline static dashboard and streams state through a WebSocket.
 
-**Tech Stack:** ESP32 Arduino framework, Python 3.11, Pydantic, PySerial, NumPy, scikit-learn, joblib, FastAPI, Uvicorn, plain HTML/CSS/JavaScript, pytest.
+**Tech Stack:** ESP32 Arduino framework, Python 3.11, PySerial, NumPy, scikit-learn, joblib, FastAPI, Uvicorn, plain HTML/CSS/JavaScript, pytest.
 
 ---
+
+### Task 0: Source-of-truth, GitHub, and R4 bootstrap
+
+**Files:**
+- Modify: Google master plan
+- Modify: `docs/plans/2026-07-15-esp32-r4-dashboard-design.md`
+- Create: `docs/TASKS.md`
+
+**Step 1:** Record the confirmed ESP32/R4 split, Gill003 audit, deferred scope, pin-placeholder rule, and Checkpoint A in the master plan and local docs.
+
+**Step 2:** Create a private GitHub repository named `team11-asl-glove`, connect it as `origin`, and push `main` plus the feature branch without committing secrets or raw recordings.
+
+**Step 3:** Audit the R4 read-only. Repair or reimage any unhealthy storage before installing anything. Only after clean filesystem and systemd checks, create the project virtual environment and keep the service disabled until the app has passed local tests.
+
+**Step 4:** Commit with `docs: lock ESP32 R4 execution plan`.
 
 ### Task 1: Repository and Python tooling
 
 **Files:**
 - Create: `pyproject.toml`
 - Create: `README.md`
+- Create: `.env.example`
+- Create locally but do not commit: `.env`
 - Create: `src/asl_glove/__init__.py`
+- Create: `src/asl_glove/settings.py`
+- Create: `tests/test_settings.py`
 - Create: `data/raw/.gitkeep`
 - Create: `data/calibration/.gitkeep`
 - Create: `models/.gitkeep`
 
-**Step 1:** Write `pyproject.toml` with Python 3.11+, runtime dependencies, a `dev` extra, pytest settings, and Ruff settings.
+**Step 1: Write failing settings tests**
 
-**Step 2:** Create the package and ignored-data placeholders.
+Specify blank pin placeholders, all-five-or-none validation, unique pin validation, explicit `serial` versus `demo` source selection, and serial as the default.
 
-**Step 3:** Create a virtual environment and install the project in editable development mode.
+**Step 2: Verify RED**
 
-**Step 4:** Run `python -m pytest` and verify the empty suite exits cleanly or reports no tests without import errors.
+Run `python -m pytest tests/test_settings.py -v` and verify the missing module causes failure.
+
+**Step 3: Implement the scaffold**
+
+Write `pyproject.toml`, the settings loader, tracked `.env.example`, ignored local `.env` with blank `FLEX_PIN_*` values, package directories, and ignored-data placeholders.
+
+**Step 4:** Create a virtual environment, install the project in editable development mode, and verify the focused test plus full suite.
 
 **Step 5:** Commit with `chore: bootstrap ESP32 R4 project`.
 
@@ -105,7 +130,7 @@ Run focused and full tests.
 
 **Step 5:** Commit with `feat: store recording-level training data`.
 
-### Task 5: Session-held-out model training
+### Task 5: Session-held-out model comparison
 
 **Files:**
 - Create: `tests/test_modeling.py`
@@ -114,7 +139,7 @@ Run focused and full tests.
 
 **Step 1: Write failing tests**
 
-Verify that the requested test session is excluded from training, metrics include per-class values and confusion matrix, artifact metadata contains schema/features/labels, and an untrusted or mismatched artifact is rejected.
+Verify that the requested test session is excluded from training, KNN and Random Forest use the same split, metrics include per-class values and confusion matrix, the winner is selected by an explicit rule, artifact metadata contains schema/features/labels/model type, and an untrusted or mismatched artifact is rejected.
 
 **Step 2: Verify RED**
 
@@ -122,13 +147,13 @@ Run `python -m pytest tests/test_modeling.py -v`.
 
 **Step 3: Implement minimally**
 
-Train the documented Random Forest configuration, save a versioned joblib bundle plus readable metrics JSON, and expose a thin CLI.
+Train documented KNN and Random Forest configurations, record macro F1, neutral false activations, artifact size, and R4-compatible timing data, then save the selected versioned joblib bundle plus a readable comparison report and thin CLI.
 
 **Step 4: Verify GREEN**
 
 Run focused and full tests.
 
-**Step 5:** Commit with `feat: train recording-level baseline model`.
+**Step 5:** Commit with `feat: compare recording-level baseline models`.
 
 ### Task 6: Confirmation, cooldown, and neutral reset
 
@@ -291,3 +316,17 @@ Start the dashboard in explicit demo mode, connect a browser, verify WebSocket u
 Identify the ESP32 serial port and exact FQBN, compile/flash firmware, inspect all five channels, connect the ESP32 to the R4, and repeat the dashboard smoke test with the real serial source.
 
 **Step 6:** Commit with `docs: add repeatable ESP32 and R4 workflow`.
+
+## Checkpoint boundaries
+
+### Checkpoint A: hardware-to-dashboard foundation
+
+Complete Tasks 0-4 and 7-10 far enough to prove the real contracts, storage boundary, API, WebSocket, dashboard, and R4 deployment. A deterministic demo source is permitted for automated and browser verification only when it is visibly labeled and explicitly selected. If no ESP32 is attached, firmware compilation, flashing, live ADC validation, and real serial ingestion remain clearly reported hardware checks.
+
+### Checkpoint B: measured recognition baseline
+
+After physical wiring is verified, collect multiple complete recording sessions for four to five classes plus neutral. Complete Tasks 5-6 and select KNN or Random Forest from held-out results. Do not proceed from a random row split or a single collection session.
+
+### Checkpoint C: Friday acceptance
+
+Run the full real path on the R4, measure recognition quality, false activations, disconnect behavior, and end-to-end latency, then document what passed and what remains. Two-way audio/display features begin only after this checkpoint and are not part of this implementation plan.
