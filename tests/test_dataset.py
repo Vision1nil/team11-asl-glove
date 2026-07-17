@@ -14,6 +14,8 @@ from asl_glove.features import FEATURE_NAMES, LEAN_FULL_RANGE_ADC_PROFILE, Featu
 from asl_glove.protocol import SensorPacket
 from asl_glove.recordings import Recording, save_recording
 
+V1_RECORDING_FIXTURE = Path(__file__).parent / "fixtures" / "v1_recording"
+
 
 def make_recording(
     recording_id: str,
@@ -45,6 +47,18 @@ def make_recording(
 
 def save(root: Path, recording_id: str, label: str, **kwargs: object) -> Path:
     return save_recording(make_recording(recording_id, label, **kwargs), root)
+
+
+def test_golden_v1_recording_freezes_the_semantic_dataset_fingerprint(
+    tmp_path: Path,
+) -> None:
+    shutil.copytree(V1_RECORDING_FIXTURE, tmp_path / "v1_recording")
+
+    catalog = scan_dataset(tmp_path)
+
+    assert catalog.is_clean is True
+    assert catalog.counts == {"A": 1, "B": 0, "C": 0}
+    assert catalog.fingerprint == "f76e7c0247bbcba70a0aa69622d90775cf54c46435985e7af00ac1986219596e"
 
 
 def test_empty_and_missing_roots_have_stable_zero_counts_and_fingerprint(tmp_path: Path) -> None:

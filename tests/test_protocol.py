@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +17,24 @@ FIRMWARE_PACKET_LINE = (
     '{"schema_version":1,"boot_id":305419896,"sequence":4382,"timestamp_ms":87640,'
     '"flex":[432,618,502,711,355]}\n'
 )
+FIXTURES = Path(__file__).parent / "fixtures"
+V1_PACKET_FIXTURE = FIXTURES / "v1_sensor_packet.jsonl"
+
+
+def test_golden_v1_wire_fixture_freezes_the_existing_packet_contract() -> None:
+    packet_bytes = V1_PACKET_FIXTURE.read_bytes()
+    line = packet_bytes.decode("utf-8")
+
+    assert packet_bytes == FIRMWARE_PACKET_LINE.encode("utf-8")
+    assert packet_bytes.count(b"\n") == 1
+    assert b"\r" not in packet_bytes
+    assert parse_sensor_packet(line) == SensorPacket(
+        schema_version=1,
+        boot_id=305419896,
+        sequence=4382,
+        timestamp_ms=87640,
+        flex=(432, 618, 502, 711, 355),
+    )
 
 
 def test_valid_firmware_packet_has_named_five_channel_contract() -> None:

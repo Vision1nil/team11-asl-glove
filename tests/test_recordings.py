@@ -11,12 +11,15 @@ import asl_glove.filesystem as filesystem_module
 import asl_glove.recordings as recordings_module
 from asl_glove.protocol import SensorPacket
 from asl_glove.recordings import (
+    CSV_FIELDS,
     RECORDING_SCHEMA_VERSION,
     Recording,
     RecordingError,
     load_recording,
     save_recording,
 )
+
+V1_RECORDING_FIXTURE = Path(__file__).parent / "fixtures" / "v1_recording"
 
 
 def packet(sequence: int, timestamp_ms: int, offset: int = 0, *, boot_id: int = 7) -> SensorPacket:
@@ -42,6 +45,37 @@ def recording(
         started_at=datetime(2026, 7, 16, 20, 0, tzinfo=UTC),
         packets=(packet(10, 100), packet(11, 120, 1), packet(12, 140, 2)),
     )
+
+
+def test_golden_v1_recording_fixture_round_trips_without_migration(tmp_path: Path) -> None:
+    fixture = load_recording(V1_RECORDING_FIXTURE)
+    source_csv = V1_RECORDING_FIXTURE / "samples.csv"
+    source_metadata = V1_RECORDING_FIXTURE / "metadata.json"
+    csv_header = source_csv.read_text(encoding="utf-8").splitlines()[0]
+
+    assert csv_header == "boot_id,sequence,timestamp_ms,thumb,index,middle,ring,pinky"
+    assert csv_header == ",".join(CSV_FIELDS)
+    assert fixture.recording_id == "v1_recording"
+    assert fixture.session_id == "session-golden"
+    assert fixture.label == "A"
+    assert fixture.calibration_id == "85500886ceb222ed"
+    assert fixture.started_at == datetime(2026, 7, 17, 12, 0, tzinfo=UTC)
+    assert len(fixture.packets) == 30
+    assert fixture.packets[0] == SensorPacket(
+        schema_version=1,
+        boot_id=305419896,
+        sequence=100,
+        timestamp_ms=10000,
+        flex=(1000, 2000, 3000, 4000, 500),
+    )
+    assert fixture.packets[-1].sequence == 129
+    assert fixture.packets[-1].timestamp_ms == 12900
+
+    saved_path = save_recording(fixture, tmp_path)
+
+    assert load_recording(saved_path) == fixture
+    assert (saved_path / "metadata.json").read_bytes() == source_metadata.read_bytes()
+    assert (saved_path / "samples.csv").read_bytes() == source_csv.read_bytes()
 
 
 def test_save_writes_sidecar_metadata_and_unmodified_raw_csv(tmp_path: Path) -> None:

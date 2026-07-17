@@ -1,6 +1,7 @@
 from pathlib import Path
 
 FIRMWARE_ROOT = Path(__file__).parents[1] / "firmware"
+FIXTURES = Path(__file__).parent / "fixtures"
 SKETCH = FIRMWARE_ROOT / "flex_reader" / "flex_reader.ino"
 CONFIG_EXAMPLE = FIRMWARE_ROOT / "flex_reader" / "config.example.h"
 PIN_PROBE = FIRMWARE_ROOT / "pin_probe" / "pin_probe.ino"
@@ -63,6 +64,26 @@ def test_firmware_emits_the_version_one_wire_contract() -> None:
             "\n      flex[4]",
         ),
     )
+
+
+def test_firmware_v1_field_order_matches_the_golden_wire_fixture() -> None:
+    sketch = read(SKETCH)
+    emitter = sketch[sketch.index("Serial.printf(") : sketch.index("sequence += 1;")]
+    fixture = (FIXTURES / "v1_sensor_packet.jsonl").read_bytes()
+    expected_format = (
+        '      "{\\"schema_version\\":1,\\"boot_id\\":%" PRIu32\n'
+        '      ",\\"sequence\\":%" PRIu32 ",\\"timestamp_ms\\":%" PRIu32\n'
+        '      ",\\"flex\\":[%u,%u,%u,%u,%u]}\\n",'
+    )
+
+    assert fixture == (
+        b'{"schema_version":1,"boot_id":305419896,"sequence":4382,'
+        b'"timestamp_ms":87640,"flex":[432,618,502,711,355]}\n'
+    )
+    assert expected_format in emitter
+    assert emitter.count("\\n") == 1
+    assert "\\r" not in emitter
+    assert "Serial.println" not in emitter
 
 
 def test_firmware_is_non_blocking_and_has_fixed_channel_order() -> None:
