@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,7 +16,13 @@ from asl_glove.features import (
     extract_recording_features,
 )
 from asl_glove.lean import ALLOWED_LABELS, REQUIRED_SAMPLES
-from asl_glove.recordings import RECORDING_SCHEMA_VERSION, Recording, RecordingError, load_recording
+from asl_glove.recordings import (
+    RECORDING_ID_PATTERN,
+    RECORDING_SCHEMA_VERSION,
+    Recording,
+    RecordingError,
+    load_recording,
+)
 
 LEAN_RECORDING_SAMPLE_COUNT = REQUIRED_SAMPLES
 DATASET_FINGERPRINT_SCHEMA_VERSION = 1
@@ -123,6 +130,137 @@ def _entries_or_issue(root: Path) -> tuple[list[Path], DatasetIssue | None]:
         )
 
 
+def _load_recording_path(
+    path: Path,
+    profile: CalibrationProfile,
+) -> DatasetRecording | DatasetIssue:
+    try:
+        if path.is_symlink():
+            return _issue(path, "symlink", "Symlink entries are not accepted as recordings")
+        if not path.exists():
+            return _issue(path, "missing_recording", "Referenced recording does not exist")
+        if not path.is_dir():
+            return _issue(
+                path,
+                "unexpected_entry",
+                "Dataset entries must be recording directories",
+            )
+    except OSError as exc:
+        return _issue(path, "invalid_recording", f"Could not inspect entry: {exc}")
+
+    try:
+        recording = load_recording(path)
+    except (OSError, RecordingError) as exc:
+        return _issue(path, "invalid_recording", str(exc))
+
+    if recording.label not in ALLOWED_LABELS:
+        return _issue(path, "unknown_label", "Lean dataset labels must be exactly A, B, or C")
+    if recording.calibration_id != profile.calibration_id:
+        return _issue(
+            path,
+            "calibration_mismatch",
+            "Recording calibration_id does not match the selected lean profile",
+        )
+    if len(recording.packets) != LEAN_RECORDING_SAMPLE_COUNT:
+        return _issue(
+            path,
+            "sample_count",
+            f"Lean recordings require exactly {LEAN_RECORDING_SAMPLE_COUNT} samples",
+        )
+
+    try:
+        features = extract_recording_features(recording, profile)
+    except (CalibrationError, FeatureError) as exc:
+        return _issue(path, "feature_error", str(exc))
+
+    return DatasetRecording(path=path, recording=recording, features=features)
+
+
+def _catalog(
+    valid: list[DatasetRecording],
+    issues: list[DatasetIssue],
+) -> DatasetCatalog:
+    recordings = tuple(
+        sorted(valid, key=lambda item: (item.recording.recording_id, item.path.name))
+    )
+    ordered_issues = tuple(sorted(issues, key=lambda item: (item.path, item.code, item.message)))
+    return DatasetCatalog(
+        recordings=recordings,
+        issues=ordered_issues,
+        fingerprint=_fingerprint(recordings),
+    )
+
+
+def _is_safe_recording_id(recording_id: object) -> bool:
+    return (
+        isinstance(recording_id, str) and RECORDING_ID_PATTERN.fullmatch(recording_id) is not None
+    )
+
+
+def scan_recording_ids(
+    data_root: str | Path,
+    recording_ids: Sequence[str],
+    profile: CalibrationProfile = LEAN_FULL_RANGE_ADC_PROFILE,
+) -> DatasetCatalog:
+    """Load only the exact recording IDs referenced by one immutable revision."""
+    root = Path(data_root)
+    try:
+        if root.exists() and not root.is_dir():
+            return _catalog(
+                [],
+                [
+                    DatasetIssue(
+                        path=root.name or ".",
+                        code="invalid_root",
+                        message="Dataset root is not a directory",
+                    )
+                ],
+            )
+    except OSError as exc:
+        return _catalog(
+            [],
+            [
+                DatasetIssue(
+                    path=root.name or ".",
+                    code="unreadable_root",
+                    message=f"Could not read dataset root: {exc}",
+                )
+            ],
+        )
+
+    valid: list[DatasetRecording] = []
+    issues: list[DatasetIssue] = []
+    seen: set[str] = set()
+    for requested_id in recording_ids:
+        if not _is_safe_recording_id(requested_id):
+            issues.append(
+                DatasetIssue(
+                    path=str(requested_id),
+                    code="invalid_recording_id",
+                    message="Recording IDs must be single safe path components",
+                )
+            )
+            continue
+        if requested_id in seen:
+            issues.append(
+                DatasetIssue(
+                    path=requested_id,
+                    code="duplicate_recording_id",
+                    message="A recording cannot appear twice in one dataset revision",
+                )
+            )
+            continue
+        seen.add(requested_id)
+
+        result = _load_recording_path(root / requested_id, profile)
+        if isinstance(result, DatasetIssue):
+            issues.append(result)
+        else:
+            valid.append(result)
+
+    return _catalog(valid, issues)
+
+
 def scan_dataset(
     root: str | Path,
     profile: CalibrationProfile = LEAN_FULL_RANGE_ADC_PROFILE,
@@ -136,67 +274,10 @@ def scan_dataset(
     for path in entries:
         if path.name == ".gitkeep":
             continue
-        try:
-            if path.is_symlink():
-                issues.append(
-                    _issue(path, "symlink", "Symlink entries are not accepted as recordings")
-                )
-                continue
-            if not path.is_dir():
-                issues.append(
-                    _issue(
-                        path, "unexpected_entry", "Dataset entries must be recording directories"
-                    )
-                )
-                continue
-        except OSError as exc:
-            issues.append(_issue(path, "invalid_recording", f"Could not inspect entry: {exc}"))
-            continue
+        result = _load_recording_path(path, profile)
+        if isinstance(result, DatasetIssue):
+            issues.append(result)
+        else:
+            valid.append(result)
 
-        try:
-            recording = load_recording(path)
-        except (OSError, RecordingError) as exc:
-            issues.append(_issue(path, "invalid_recording", str(exc)))
-            continue
-
-        if recording.label not in ALLOWED_LABELS:
-            issues.append(
-                _issue(path, "unknown_label", "Lean dataset labels must be exactly A, B, or C")
-            )
-            continue
-        if recording.calibration_id != profile.calibration_id:
-            issues.append(
-                _issue(
-                    path,
-                    "calibration_mismatch",
-                    "Recording calibration_id does not match the selected lean profile",
-                )
-            )
-            continue
-        if len(recording.packets) != LEAN_RECORDING_SAMPLE_COUNT:
-            issues.append(
-                _issue(
-                    path,
-                    "sample_count",
-                    f"Lean recordings require exactly {LEAN_RECORDING_SAMPLE_COUNT} samples",
-                )
-            )
-            continue
-
-        try:
-            features = extract_recording_features(recording, profile)
-        except (CalibrationError, FeatureError) as exc:
-            issues.append(_issue(path, "feature_error", str(exc)))
-            continue
-
-        valid.append(DatasetRecording(path=path, recording=recording, features=features))
-
-    recordings = tuple(
-        sorted(valid, key=lambda item: (item.recording.recording_id, item.path.name))
-    )
-    ordered_issues = tuple(sorted(issues, key=lambda item: (item.path, item.code, item.message)))
-    return DatasetCatalog(
-        recordings=recordings,
-        issues=ordered_issues,
-        fingerprint=_fingerprint(recordings),
-    )
+    return _catalog(valid, issues)
