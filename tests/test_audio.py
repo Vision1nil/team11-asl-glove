@@ -77,6 +77,21 @@ class ProcessFactory:
         return self.process
 
 
+class GatedProcessFactory:
+    def __init__(self, *processes: FakeProcess) -> None:
+        self.processes = processes
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    async def __call__(self, *argv: object, **kwargs: object) -> FakeProcess:
+        call_index = len(self.calls)
+        self.calls.append((argv, kwargs))
+        self.entered.set()
+        await self.release.wait()
+        return self.processes[call_index]
+
+
 def reader_with(data: bytes = b"", *, eof: bool = True) -> asyncio.StreamReader:
     reader = asyncio.StreamReader()
     if data:
@@ -262,6 +277,97 @@ async def test_arecord_close_is_idempotent_and_terminates_and_waits_once() -> No
     assert process.terminate_calls == 1
     assert process.kill_calls == 0
     assert process.wait_calls == 1
+
+
+@pytest.mark.anyio
+async def test_two_concurrent_starts_create_and_share_exactly_one_child() -> None:
+    first_process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+    )
+    second_process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+    )
+    factory = GatedProcessFactory(first_process, second_process)
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=factory,
+    )
+
+    first_start = asyncio.create_task(microphone.start())
+    await factory.entered.wait()
+    second_start = asyncio.create_task(microphone.start())
+    await asyncio.sleep(0)
+    factory.release.set()
+    await asyncio.gather(first_start, second_start)
+    await microphone.close()
+
+    try:
+        assert len(factory.calls) == 1
+        assert first_process.terminate_calls == 1
+        assert first_process.wait_calls == 1
+        assert second_process.terminate_calls == 0
+        assert second_process.wait_calls == 0
+    finally:
+        for process in (first_process, second_process):
+            if process.returncode is None:
+                process.terminate()
+                await process.wait()
+
+
+@pytest.mark.anyio
+async def test_close_racing_gated_start_waits_then_reaps_created_child() -> None:
+    process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+    )
+    factory = GatedProcessFactory(process)
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=factory,
+    )
+
+    start_task = asyncio.create_task(microphone.start())
+    await factory.entered.wait()
+    close_task = asyncio.create_task(microphone.close())
+    await asyncio.sleep(0)
+
+    try:
+        assert close_task.done() is False
+        factory.release.set()
+        await asyncio.gather(start_task, close_task)
+
+        assert process.terminate_calls == 1
+        assert process.wait_calls == 1
+        assert microphone._process is None
+        with pytest.raises(MicrophoneError, match="already been closed"):
+            await microphone.start()
+        assert len(factory.calls) == 1
+    finally:
+        factory.release.set()
+        await asyncio.gather(start_task, close_task, return_exceptions=True)
+        await microphone.close()
+
+
+@pytest.mark.anyio
+async def test_start_after_completed_close_rejects_without_invoking_factory() -> None:
+    process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+    )
+    factory = ProcessFactory(process)
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=factory,
+    )
+
+    await microphone.close()
+
+    with pytest.raises(MicrophoneError, match="already been closed"):
+        await microphone.start()
+    assert factory.calls == []
+    assert process.terminate_calls == 0
 
 
 @pytest.mark.anyio

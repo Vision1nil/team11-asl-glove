@@ -172,7 +172,7 @@ class ArecordMicrophone:
         self._process: _ArecordProcess | None = None
         self._stderr_task: asyncio.Task[bytes] | None = None
         self._stderr_bytes = b""
-        self._close_lock = asyncio.Lock()
+        self._lifecycle_lock = asyncio.Lock()
         self._closed = False
 
     @property
@@ -199,10 +199,14 @@ class ArecordMicrophone:
     async def start(self) -> None:
         """Start the real recorder once, raising instead of substituting fake audio."""
 
-        if self._process is not None:
-            return
+        async with self._lifecycle_lock:
+            await self._start_locked()
+
+    async def _start_locked(self) -> None:
         if self._closed:
             raise MicrophoneError("The R4 microphone source has already been closed.")
+        if self._process is not None:
+            return
 
         try:
             process = await self._process_factory(
@@ -255,10 +259,11 @@ class ArecordMicrophone:
     async def frames(self) -> AsyncIterator[bytes]:
         """Yield immutable complete PCM frames in stdout order until stopped."""
 
-        if self._process is None or self._process.stdout is None:
-            raise MicrophoneError("Start the R4 microphone before reading audio frames.")
+        async with self._lifecycle_lock:
+            if self._process is None or self._process.stdout is None:
+                raise MicrophoneError("Start the R4 microphone before reading audio frames.")
+            stream = self._process.stdout
 
-        stream = self._process.stdout
         try:
             while True:
                 try:
@@ -272,37 +277,42 @@ class ArecordMicrophone:
     async def close(self) -> None:
         """Idempotently stop and reap the recorder, escalating to kill on timeout."""
 
-        async with self._close_lock:
-            process = self._process
-            if process is None:
-                self._closed = True
-                return
-            self._closed = True
+        async with self._lifecycle_lock:
+            await self._close_locked()
 
-            try:
-                if process.returncode is None:
+    async def _close_locked(self) -> None:
+        process = self._process
+        if process is None:
+            self._closed = True
+            return
+        self._closed = True
+
+        try:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.terminate()
+                try:
+                    await self._wait_for(process.wait(), self.close_timeout_s)
+                except TimeoutError:
                     with suppress(ProcessLookupError):
-                        process.terminate()
+                        if process.returncode is None:
+                            process.kill()
                     try:
                         await self._wait_for(process.wait(), self.close_timeout_s)
                     except TimeoutError:
-                        with suppress(ProcessLookupError):
-                            if process.returncode is None:
-                                process.kill()
-                        try:
-                            await self._wait_for(process.wait(), self.close_timeout_s)
-                        except TimeoutError:
-                            await process.wait()
-                else:
-                    await process.wait()
-            except asyncio.CancelledError:
-                with suppress(ProcessLookupError):
-                    if process.returncode is None:
-                        process.kill()
+                        await process.wait()
+            else:
                 await process.wait()
-                raise
-            finally:
+        except asyncio.CancelledError:
+            with suppress(ProcessLookupError):
+                if process.returncode is None:
+                    process.kill()
+            await process.wait()
+            raise
+        finally:
+            try:
                 await self._finish_stderr()
+            finally:
                 self._process = None
 
     async def _drain_stderr(self, stream: _ProcessByteStream) -> bytes:
@@ -334,11 +344,7 @@ class ArecordMicrophone:
         if process is None:
             raise MicrophoneError("The R4 microphone stopped before a complete frame was read.")
 
-        if process.returncode is None:
-            await self.close()
-        else:
-            await process.wait()
-            await self._finish_stderr()
+        await self.close()
 
         returncode = process.returncode
         code_text = "unknown" if returncode is None else str(returncode)
