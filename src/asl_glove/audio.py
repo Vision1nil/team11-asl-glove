@@ -145,9 +145,12 @@ class PcmUtteranceSegmenter:
         self._speech_frame_count = 0
         self._trailing_silence_frames = 0
 
-    def feed(self, frame: bytes) -> list[AudioAction]:
+    def feed(self, frame: bytes | bytearray | memoryview) -> list[AudioAction]:
         """Consume one complete frame and return provider actions in wire order."""
 
+        if not isinstance(frame, (bytes, bytearray, memoryview)):
+            raise TypeError("PCM frame must be bytes-like")
+        frame = bytes(frame)
         if len(frame) != self.frame_bytes:
             raise ValueError(f"PCM frame must contain exactly {self.frame_bytes} bytes")
 
@@ -199,6 +202,8 @@ class PcmUtteranceSegmenter:
 
     def _boundary_action(self) -> AudioCommit | AudioClear | None:
         if self._active_frame_count >= self._max_utterance_frames:
+            if self._speech_frame_count < self._min_speech_frames:
+                return AudioClear()
             return AudioCommit()
 
         if self._trailing_silence_frames >= self._silence_frames:

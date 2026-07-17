@@ -195,6 +195,48 @@ def test_hard_max_forces_one_commit_in_continuous_noise_and_resets_cleanly() -> 
     ]
 
 
+def test_hard_max_clears_when_audio_never_reaches_minimum_real_speech() -> None:
+    segmenter = PcmUtteranceSegmenter(
+        rms_threshold=100.0,
+        pre_roll_ms=0,
+        onset_ms=80,
+        min_speech_ms=160,
+        silence_ms=700,
+        soft_commit_ms=160,
+        soft_silence_ms=200,
+        max_utterance_ms=160,
+    )
+    onset = [pcm_frame(value) for value in range(1_001, 1_005)]
+    trailing_silence = [pcm_frame(0)] * 4
+
+    actions = feed_all(segmenter, [*onset, *trailing_silence])
+
+    assert actions == [
+        *(AudioAppend(frame) for frame in onset),
+        *(AudioAppend(frame) for frame in trailing_silence),
+        AudioClear(),
+    ]
+    assert not any(isinstance(action, AudioCommit) for action in actions)
+
+
+def test_mutating_a_bytearray_after_feed_cannot_change_buffered_audio() -> None:
+    segmenter = small_segmenter()
+    mutable_onset = bytearray(pcm_frame(1_001))
+    original_onset = bytes(mutable_onset)
+    second_onset = pcm_frame(1_002)
+
+    assert segmenter.feed(mutable_onset) == []
+    mutable_onset[:] = pcm_frame(2_001)
+
+    actions = segmenter.feed(second_onset)
+
+    assert actions == [
+        AudioAppend(original_onset),
+        AudioAppend(second_onset),
+    ]
+    assert all(type(action.data) is bytes for action in actions)
+
+
 def test_stop_clears_only_audio_already_sent_for_an_unfinished_utterance() -> None:
     segmenter = small_segmenter()
     onset = [pcm_frame(1_001), pcm_frame(1_002)]
