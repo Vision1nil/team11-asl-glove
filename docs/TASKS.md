@@ -12,8 +12,8 @@ This board is ordered by dependency. A checked software task still requires the 
 - [x] Image a new R4 microSD card and restore Raspberry Pi Connect and key-based SSH.
 - [x] Verify system services, Raspberry Pi Connect services, and current-boot filesystem/storage checks are clean.
 - [ ] Update the Google master plan (currently blocked because the connected Google account has view-only permission).
-- [ ] Create private GitHub repository `team11-asl-glove`, add `origin`, and push `main`.
-- [ ] Push `feature/esp32-dashboard` and open a draft pull request after Checkpoint A.
+- [x] Create private GitHub repository `team11-asl-glove`, add `origin`, and push `main`.
+- [x] Push `feature/esp32-dashboard` and open draft pull request #1 after Checkpoint A.
 
 ## Phase 1: repository and configuration
 
