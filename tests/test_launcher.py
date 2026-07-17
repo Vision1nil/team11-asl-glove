@@ -6,6 +6,7 @@ import pytest
 import uvicorn
 
 from asl_glove.launcher import build_application, load_settings
+from asl_glove.packet_feed import PacketFeed
 from asl_glove.sources import DemoSensorSource, SensorSourceError, SerialSensorSource
 
 
@@ -36,6 +37,7 @@ def test_demo_flag_is_explicit_and_builds_simulated_application(tmp_path: Path) 
 
     assert isinstance(app.state.source, DemoSensorSource)
     assert app.state.source.is_simulated is True
+    assert isinstance(app.state.packet_feed, PacketFeed)
 
 
 def test_default_application_refuses_blank_real_serial_port(tmp_path: Path) -> None:

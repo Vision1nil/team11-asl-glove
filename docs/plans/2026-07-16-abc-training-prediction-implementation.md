@@ -68,8 +68,10 @@
 **Files:**
 - Create: `src/asl_glove/dataset.py`
 - Create: `tests/test_dataset.py`
-- Modify: `src/asl_glove/config.py`
-- Modify: `tests/test_config.py`
+- Modify: `src/asl_glove/settings.py`
+- Modify: `tests/test_settings.py`
+- Modify: `tests/test_launcher.py`
+- Modify: `tests/test_sensor_sources.py` if required settings affect source fixtures
 - Modify: `src/asl_glove/recordings.py`
 - Modify: `tests/test_recordings.py`
 - Modify: `src/asl_glove/features.py`

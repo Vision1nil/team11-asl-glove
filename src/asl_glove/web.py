@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from asl_glove.hub import DashboardSensorSource, SensorHub, run_sensor_source
+from asl_glove.packet_feed import PacketFeed
 
 DEFAULT_STATIC_ROOT = Path(__file__).with_name("static")
 
@@ -20,27 +21,33 @@ def create_app(
     *,
     hub: SensorHub | None = None,
     source: DashboardSensorSource | None = None,
+    packet_feed: PacketFeed | None = None,
     static_root: str | Path = DEFAULT_STATIC_ROOT,
 ) -> FastAPI:
-    sensor_hub = hub or SensorHub()
+    sensor_hub = hub if hub is not None else SensorHub()
+    sensor_packets = packet_feed if packet_feed is not None else PacketFeed()
     assets = Path(static_root)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         task: asyncio.Task[None] | None = None
         if source is not None:
-            task = asyncio.create_task(run_sensor_source(source, sensor_hub))
+            task = asyncio.create_task(run_sensor_source(source, sensor_hub, sensor_packets))
         try:
             yield
         finally:
-            if task is not None:
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
+            try:
+                if task is not None:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+            finally:
+                await sensor_packets.close()
 
     app = FastAPI(title="Team 11 ASL Glove", lifespan=lifespan)
     app.state.hub = sensor_hub
     app.state.source = source
+    app.state.packet_feed = sensor_packets
     app.mount("/static", StaticFiles(directory=assets), name="static")
 
     @app.get("/api/health")

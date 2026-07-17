@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any, Protocol
 
+from asl_glove.packet_feed import PacketFeed
 from asl_glove.protocol import SensorPacket
 from asl_glove.sources import SourceSnapshot
 
 DashboardState = dict[str, Any]
 LOGGER = logging.getLogger(__name__)
 SOURCE_STATE_KEYS = ("source", "transport", "packet")
+OPERATIONAL_STATE_KEYS = frozenset(("calibration", "collection", "model", "prediction"))
 
 
 class DashboardSensorSource(Protocol):
@@ -163,6 +166,26 @@ class SensorHub:
             self._condition.notify_all()
             return self._version
 
+    async def patch_sections(self, **sections: Mapping[str, Any]) -> int:
+        """Shallow-merge selected operational sections in one atomic update."""
+        for name, values in sections.items():
+            if name not in OPERATIONAL_STATE_KEYS:
+                raise ValueError(f"cannot patch section {name!r}")
+            if not isinstance(values, Mapping):
+                raise TypeError(f"section {name!r} patch must be a mapping")
+
+        patches = {name: deepcopy(dict(values)) for name, values in sections.items()}
+        async with self._condition:
+            updated = deepcopy(self._state)
+            for name, values in patches.items():
+                updated[name] = updated[name] | values
+            if updated == self._state:
+                return self._version
+            self._state = updated
+            self._version += 1
+            self._condition.notify_all()
+            return self._version
+
     async def snapshot(self) -> tuple[int, DashboardState]:
         async with self._condition:
             return self._version, deepcopy(self._state)
@@ -173,12 +196,22 @@ class SensorHub:
             return self._version, deepcopy(self._state)
 
 
-async def run_sensor_source(source: DashboardSensorSource, hub: SensorHub) -> None:
+async def run_sensor_source(
+    source: DashboardSensorSource,
+    hub: SensorHub,
+    packet_feed: PacketFeed,
+) -> None:
     """Read a blocking source off-loop and broadcast its latest honest state."""
     try:
         while True:
             packet = await asyncio.to_thread(source.read_packet)
-            await hub.publish_source(source.snapshot())
+            snapshot = source.snapshot()
+            await hub.publish_source(snapshot)
+            if packet is not None:
+                received_at = snapshot.stream.last_received_at
+                if received_at is None:
+                    raise RuntimeError("sensor packet is missing its host receive time")
+                await packet_feed.publish(packet, received_at)
             delay = source.sample_interval_s if packet is not None else source.idle_interval_s
             await asyncio.sleep(max(0.0, delay))
     except asyncio.CancelledError:
@@ -191,4 +224,10 @@ async def run_sensor_source(source: DashboardSensorSource, hub: SensorHub) -> No
             error=exc,
         )
     finally:
-        source.close()
+        try:
+            try:
+                source.close()
+            except Exception:
+                LOGGER.exception("Failed to close sensor source")
+        finally:
+            await packet_feed.close()
