@@ -13,10 +13,11 @@ SHA256:VyLZT5k9etfoUrKN6nVDaPYzildRhZhg7ln9aSEgPr8
 ```
 
 The following setup retrieves only the ED25519 key, requires exactly one
-non-comment unique key, shows its SHA-256 fingerprint, and aborts on a missing,
-duplicate, or mismatched result. If `known_hosts` already contains an entry for
-`team11.local`, it extracts that entry and verifies the same fingerprint. It
-never overwrites or silently trusts an existing key.
+non-comment unique key record, separately verifies its key type, shows its
+SHA-256 fingerprint, and aborts on a missing, duplicate, or mismatched result.
+If `known_hosts` already contains an entry for `team11.local`, it counts all
+unique non-comment key records before separately checking the sole record's
+type and fingerprint. It never overwrites or silently trusts an existing key.
 
 ```bash
 set -euo pipefail
@@ -34,12 +35,17 @@ touch "$HOME/.ssh/known_hosts" "$HOME/.ssh/config"
 chmod 0600 "$HOME/.ssh/known_hosts" "$HOME/.ssh/config"
 
 ssh-keyscan -T 5 -t ed25519 team11.local >"$scan_file" 2>/dev/null
-awk 'NF && $1 !~ /^#/ && $2 == "ssh-ed25519" { print }' "$scan_file" |
-  sort -u >"$scan_keys"
+awk 'NF && $1 !~ /^#/ { print }' "$scan_file" | sort -u >"$scan_keys"
 scan_count="$(wc -l <"$scan_keys" | tr -d '[:space:]')"
 if [[ "$scan_count" != "1" ]]; then
   printf 'Expected exactly one non-comment unique key; found %s.\n' \
     "$scan_count" >&2
+  exit 1
+fi
+scan_key_type="$(awk 'NR == 1 { print $2 }' "$scan_keys")"
+if [[ "$scan_key_type" != "ssh-ed25519" ]]; then
+  printf 'Expected an ED25519 R4 host key; refusing key type %s.\n' \
+    "$scan_key_type" >&2
   exit 1
 fi
 
@@ -51,11 +57,16 @@ if [[ "$scan_fingerprint" != "$expected_fingerprint" ]]; then
 fi
 
 if ssh-keygen -F team11.local -f "$HOME/.ssh/known_hosts" >"$existing_lookup"; then
-  awk 'NF && $1 !~ /^#/ && $2 == "ssh-ed25519" { print }' \
-    "$existing_lookup" | sort -u >"$existing_keys"
+  awk 'NF && $1 !~ /^#/ { print }' "$existing_lookup" |
+    sort -u >"$existing_keys"
   existing_count="$(wc -l <"$existing_keys" | tr -d '[:space:]')"
   if [[ "$existing_count" != "1" ]]; then
     printf 'Existing team11.local key set is ambiguous; refusing to change it.\n' >&2
+    exit 1
+  fi
+  existing_key_type="$(awk 'NR == 1 { print $2 }' "$existing_keys")"
+  if [[ "$existing_key_type" != "ssh-ed25519" ]]; then
+    printf 'Existing team11.local key is not ED25519; refusing to change it.\n' >&2
     exit 1
   fi
   existing_fingerprint="$(
@@ -133,7 +144,15 @@ printf 'Verified R4 hostname: %s\n' "$remote_hostname"
 
 Do this only after the change is merged into the canonical
 `/home/team11/asl-glove` checkout. Do not copy the helper from an unmerged
-worktree.
+worktree. The helper uses Python 3 to parse the dashboard status response.
+Verify that dependency before installation:
+
+```bash
+if ! command -v python3 >/dev/null 2>&1; then
+  printf 'python3 is required by asl-glove-site.\n' >&2
+  exit 1
+fi
+```
 
 ```bash
 mkdir -p "$HOME/.local/bin"

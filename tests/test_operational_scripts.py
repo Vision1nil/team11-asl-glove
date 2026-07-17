@@ -110,12 +110,16 @@ def _run_site_helper(
     curl_mode: str = "real",
     systemctl_exit: int = 0,
     stale_socket: bool = False,
+    health_attempts: str = "2",
+    python3_command: str | None = None,
+    ssh_dir_mode: int = 0o755,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, Path], Path]:
     assert SITE_HELPER.is_file(), f"missing helper: {SITE_HELPER}"
     fake_bin, logs = _fake_site_commands(tmp_path)
     home = tmp_path / "home"
     ssh_dir = home / ".ssh"
     ssh_dir.mkdir(parents=True)
+    ssh_dir.chmod(ssh_dir_mode)
     control_socket = ssh_dir / "asl-glove-dashboard.sock"
     if stale_socket:
         control_socket.touch()
@@ -134,9 +138,11 @@ def _run_site_helper(
             "SSH_LOG": str(logs["ssh"]),
             "SSH_MASTER_EXIT": str(master_exit),
             "SSH_SYSTEMCTL_EXIT": str(systemctl_exit),
-            "ASL_GLOVE_SITE_HEALTH_ATTEMPTS": "2",
+            "ASL_GLOVE_SITE_HEALTH_ATTEMPTS": health_attempts,
         }
     )
+    if python3_command is not None:
+        env["ASL_GLOVE_SITE_PYTHON3"] = python3_command
     result = subprocess.run(
         [str(SITE_HELPER), *arguments],
         cwd=PROJECT_ROOT,
@@ -516,6 +522,84 @@ def test_site_start_closes_only_a_new_tunnel_after_health_timeout(
     assert _read_log(logs["open"]) == []
 
 
+def test_site_start_closes_new_tunnel_when_remote_service_start_fails(
+    tmp_path: Path,
+) -> None:
+    result, logs, control_socket = _run_site_helper(
+        tmp_path,
+        "start",
+        "--no-open",
+        systemctl_exit=1,
+    )
+
+    assert result.returncode == 1
+    assert "Could not start asl-glove-dashboard.service on the R4." in result.stderr
+    assert (f"-S {control_socket} -O exit asl-r4") in _read_log(logs["ssh"])
+    assert _read_log(logs["curl"]) == []
+    assert _read_log(logs["open"]) == []
+
+
+def test_site_start_preserves_reused_tunnel_when_remote_service_start_fails(
+    tmp_path: Path,
+) -> None:
+    result, logs, _ = _run_site_helper(
+        tmp_path,
+        "start",
+        "--no-open",
+        master_exit=0,
+        systemctl_exit=1,
+    )
+
+    assert result.returncode == 1
+    assert "Could not start asl-glove-dashboard.service on the R4." in result.stderr
+    assert not any(" -O exit " in call for call in _read_log(logs["ssh"]))
+    assert _read_log(logs["curl"]) == []
+    assert _read_log(logs["open"]) == []
+
+
+def test_site_start_requires_python3_before_any_ssh_or_health_work(
+    tmp_path: Path,
+) -> None:
+    result, logs, _ = _run_site_helper(
+        tmp_path,
+        "start",
+        "--no-open",
+        python3_command="definitely-missing-asl-glove-python3",
+    )
+
+    assert result.returncode == 1
+    assert "python3 is required" in result.stderr
+    for command in ("ssh", "curl", "open", "lsof", "sleep"):
+        assert _read_log(logs[command]) == []
+
+
+def test_site_start_rejects_invalid_health_attempts_with_exit_two(
+    tmp_path: Path,
+) -> None:
+    result, logs, _ = _run_site_helper(
+        tmp_path,
+        "start",
+        "--no-open",
+        health_attempts="0",
+    )
+
+    assert result.returncode == 2
+    assert "must be an integer from 1 to 30" in result.stderr
+    assert _read_log(logs["ssh"]) == []
+
+
+def test_site_start_enforces_private_ssh_directory_permissions(tmp_path: Path) -> None:
+    result, _, control_socket = _run_site_helper(
+        tmp_path,
+        "start",
+        "--no-open",
+        ssh_dir_mode=0o777,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert stat.S_IMODE(control_socket.parent.stat().st_mode) == 0o700
+
+
 def test_site_start_rejects_simulated_source_and_closes_new_tunnel(
     tmp_path: Path,
 ) -> None:
@@ -610,6 +694,24 @@ def test_mac_connection_guide_pins_verified_host_identity_and_installation() -> 
         assert required in guide
     assert "model-dataset-management/scripts/asl-glove-site" not in guide
     assert "StrictHostKeyChecking=no" not in guide
+
+
+def test_mac_connection_guide_counts_all_existing_key_types_before_trust() -> None:
+    guide = MAC_CONNECTION_DOC.read_text(encoding="utf-8")
+
+    assert guide.count("awk 'NF && $1 !~ /^#/ { print }'") >= 2
+    assert '$2 == "ssh-ed25519" { print }' not in guide
+    assert 'existing_key_type="$(awk' in guide
+    assert '"$existing_key_type" != "ssh-ed25519"' in guide
+    assert 'scan_key_type="$(awk' in guide
+    assert '"$scan_key_type" != "ssh-ed25519"' in guide
+
+
+def test_mac_connection_guide_checks_python3_dependency() -> None:
+    guide = MAC_CONNECTION_DOC.read_text(encoding="utf-8")
+
+    assert "command -v python3 >/dev/null 2>&1" in guide
+    assert "python3 is required" in guide
 
 
 def test_readme_links_mac_connection_guide_without_claiming_installation() -> None:
