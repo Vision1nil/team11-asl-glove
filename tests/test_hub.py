@@ -141,6 +141,16 @@ def test_default_state_is_honestly_disconnected_and_unavailable() -> None:
     assert state["calibration"]["status"] == "missing"
     assert state["model"]["status"] == "missing"
     assert state["prediction"]["confirmed"] is None
+    assert state["captions"] == {
+        "available": False,
+        "enabled": False,
+        "status": "not_listening",
+        "message": "Not listening",
+        "partial": "",
+        "finalized": [],
+        "last_error": None,
+        "display_error": None,
+    }
 
 
 def test_source_snapshot_becomes_json_safe_dashboard_state() -> None:
@@ -198,6 +208,14 @@ async def test_source_update_preserves_operational_subsystems_and_deduplicates()
     initial["collection"] = initial["collection"] | {"active": True, "label": "A"}
     initial["model"] = initial["model"] | {"status": "ready", "model_type": "knn"}
     initial["prediction"] = initial["prediction"] | {"candidate": "A", "stable_count": 2}
+    initial["captions"] = initial["captions"] | {
+        "available": True,
+        "enabled": True,
+        "status": "listening",
+        "message": "Listening",
+        "partial": "hello",
+        "finalized": ["already spoken"],
+    }
     source = DemoSensorSource(boot_id=91)
     source.read_packet()
     hub = SensorHub(initial)
@@ -211,6 +229,7 @@ async def test_source_update_preserves_operational_subsystems_and_deduplicates()
     assert state["collection"]["label"] == "A"
     assert state["model"]["model_type"] == "knn"
     assert state["prediction"]["candidate"] == "A"
+    assert state["captions"] == initial["captions"]
 
 
 @pytest.mark.anyio
@@ -222,6 +241,7 @@ async def test_patch_sections_shallow_merges_operational_state_in_one_version() 
         collection={"active": True, "label": "A"},
         model={"status": "training"},
         prediction={"candidate": "A", "score": 0.8},
+        captions={"available": True, "message": "Caption service ready"},
     )
     snapshot_version, state = await hub.snapshot()
 
@@ -235,6 +255,40 @@ async def test_patch_sections_shallow_merges_operational_state_in_one_version() 
     assert state["collection"]["sample_count"] == 0
     assert state["model"]["status"] == "training"
     assert state["prediction"]["candidate"] == "A"
+    assert state["captions"]["available"] is True
+    assert state["captions"]["message"] == "Caption service ready"
+    assert state["captions"]["finalized"] == []
+
+
+@pytest.mark.anyio
+async def test_caption_patch_is_deep_copied_json_safe_and_deduplicated() -> None:
+    hub = SensorHub()
+    finalized = ["first"]
+
+    first_version = await hub.patch_sections(
+        captions={
+            "available": True,
+            "enabled": True,
+            "status": "listening",
+            "message": "Listening",
+            "finalized": finalized,
+        }
+    )
+    finalized.append("mutated")
+    _, state = await hub.snapshot()
+    duplicate_version = await hub.patch_sections(
+        captions={
+            "available": True,
+            "enabled": True,
+            "status": "listening",
+            "message": "Listening",
+            "finalized": ["first"],
+        }
+    )
+
+    assert state["captions"]["finalized"] == ["first"]
+    assert isinstance(state["captions"]["finalized"], list)
+    assert duplicate_version == first_version
 
 
 @pytest.mark.anyio
