@@ -71,13 +71,20 @@ cd /home/team11/asl-glove
 .venv/bin/python scripts/run_dashboard.py
 ```
 
-From the Mac, keep the server loopback-only and open a tunnel:
+From the Mac, keep the server loopback-only and follow the
+[Mac dashboard connection](docs/mac-dashboard-connection.md) guide to verify
+the stable `team11.local` host identity and install the checked-in tunnel
+helper after merge. The helper is not installed automatically. Once installed:
 
 ```bash
-ssh -L 8000:127.0.0.1:8000 team11@R4_IP_ADDRESS
+asl-glove-site start
+asl-glove-site start --no-open
+asl-glove-site status
+asl-glove-site stop
 ```
 
-Then open <http://127.0.0.1:8000/train> or <http://127.0.0.1:8000/predict>.
+Then use <http://127.0.0.1:8000/train> or
+<http://127.0.0.1:8000/predict>.
 
 ## Run the dashboard on the Mac
 
@@ -95,11 +102,9 @@ For the real path, set `SERIAL_PORT` in the ignored `.env` file to the ESP32 dev
 .venv/bin/python scripts/run_dashboard.py
 ```
 
-The default bind is loopback-only. After transfer to the R4, normal remote access will use an SSH tunnel from the Mac:
-
-```bash
-ssh -L 8000:127.0.0.1:8000 team11@R4_IP_ADDRESS
-```
+The default bind is loopback-only. After transfer to the R4, use the verified
+`asl-r4` host alias and controlled tunnel documented in the
+[Mac dashboard connection](docs/mac-dashboard-connection.md) guide.
 
 An explicit `--host 0.0.0.0` bind is reserved for a trusted local network and is not the default.
 

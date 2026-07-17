@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SSH_HOST="asl-r4"
+CONTROL_SOCKET="${HOME}/.ssh/asl-glove-dashboard.sock"
+LOCAL_URL="http://127.0.0.1:8000/predict"
+STATUS_URL="http://127.0.0.1:8000/api/status"
+HEALTH_ATTEMPTS="${ASL_GLOVE_SITE_HEALTH_ATTEMPTS:-10}"
+TUNNEL_CREATED=0
+
+usage() {
+  cat <<'EOF'
+Usage:
+  asl-glove-site start [--no-open]
+  asl-glove-site stop
+  asl-glove-site status
+EOF
+}
+
+fail() {
+  printf 'asl-glove-site: %s\n' "$*" >&2
+  return 1
+}
+
+master_is_live() {
+  ssh -S "$CONTROL_SOCKET" -O check "$SSH_HOST" >/dev/null 2>&1
+}
+
+close_new_tunnel() {
+  if ((TUNNEL_CREATED == 1)); then
+    ssh -S "$CONTROL_SOCKET" -O exit "$SSH_HOST" >/dev/null 2>&1 || true
+  fi
+}
+
+read_dashboard_status() {
+  local attempt response simulated
+
+  for ((attempt = 1; attempt <= HEALTH_ATTEMPTS; attempt += 1)); do
+    if response="$(
+      curl --fail --silent --show-error --max-time 2 "$STATUS_URL" 2>/dev/null
+    )"; then
+      if simulated="$(
+        python3 -c '
+import json
+import sys
+
+payload = json.load(sys.stdin)
+value = payload["source"]["simulated"]
+if type(value) is not bool:
+    raise ValueError("source.simulated must be a JSON boolean")
+print("true" if value else "false")
+' <<<"$response" 2>/dev/null
+      )"; then
+        if [[ "$simulated" == "true" ]]; then
+          printf '%s\n' \
+            "asl-glove-site: Dashboard rejected because it reports a simulated source." \
+            >&2
+          return 2
+        fi
+        return 0
+      fi
+    fi
+
+    if ((attempt < HEALTH_ATTEMPTS)); then
+      sleep 1
+    fi
+  done
+
+  printf '%s\n' "asl-glove-site: Dashboard health check timed out." >&2
+  return 1
+}
+
+start_site() {
+  local open_browser=1 status
+
+  if (($# > 1)); then
+    usage >&2
+    return 2
+  fi
+  if (($# == 1)); then
+    if [[ "$1" != "--no-open" ]]; then
+      usage >&2
+      return 2
+    fi
+    open_browser=0
+  fi
+
+  mkdir -p "${HOME}/.ssh"
+
+  if master_is_live; then
+    printf '%s\n' "Reusing the active dashboard tunnel."
+  else
+    if [[ -e "$CONTROL_SOCKET" ]]; then
+      rm -f -- "$CONTROL_SOCKET"
+      printf '%s\n' "Removed a stale dashboard control socket."
+    fi
+
+    if lsof -nP -iTCP:8000 -sTCP:LISTEN -t >/dev/null 2>&1; then
+      fail "Local port 8000 is already in use by an unrelated process."
+      return 1
+    fi
+
+    if ! ssh \
+      -M \
+      -S "$CONTROL_SOCKET" \
+      -fN \
+      -o ExitOnForwardFailure=yes \
+      -o ServerAliveInterval=30 \
+      -o ServerAliveCountMax=3 \
+      -L 127.0.0.1:8000:127.0.0.1:8000 \
+      "$SSH_HOST"; then
+      fail "Could not create the dashboard tunnel."
+      return 1
+    fi
+    TUNNEL_CREATED=1
+    printf '%s\n' "Created the dashboard tunnel."
+  fi
+
+  if ! ssh -S "$CONTROL_SOCKET" "$SSH_HOST" \
+    systemctl --user start asl-glove-dashboard.service; then
+    fail "Could not start asl-glove-dashboard.service on the R4."
+    close_new_tunnel
+    return 1
+  fi
+
+  if read_dashboard_status; then
+    status=0
+  else
+    status=$?
+  fi
+  if ((status != 0)); then
+    close_new_tunnel
+    return "$status"
+  fi
+
+  printf 'Dashboard: healthy (real sensor source)\n'
+  printf 'URL: %s\n' "$LOCAL_URL"
+  if ((open_browser == 1)); then
+    open "$LOCAL_URL"
+  fi
+}
+
+stop_site() {
+  if master_is_live; then
+    if ! ssh -S "$CONTROL_SOCKET" -O exit "$SSH_HOST"; then
+      fail "Could not stop the dashboard tunnel."
+      return 1
+    fi
+    printf '%s\n' "Dashboard tunnel stopped."
+    return 0
+  fi
+
+  if [[ -e "$CONTROL_SOCKET" ]]; then
+    rm -f -- "$CONTROL_SOCKET"
+    printf '%s\n' "Removed a stale dashboard control socket."
+  fi
+  printf '%s\n' "Dashboard tunnel is not running."
+}
+
+status_site() {
+  local status
+
+  if ! master_is_live; then
+    if [[ -e "$CONTROL_SOCKET" ]]; then
+      printf '%s\n' "Tunnel: inactive (stale control socket)"
+    else
+      printf '%s\n' "Tunnel: inactive"
+    fi
+    return 1
+  fi
+
+  printf '%s\n' "Tunnel: active"
+  if read_dashboard_status; then
+    status=0
+  else
+    status=$?
+  fi
+  if ((status != 0)); then
+    printf '%s\n' "Dashboard: unhealthy"
+    return "$status"
+  fi
+  printf '%s\n' "Dashboard: healthy (real sensor source)"
+}
+
+if ! [[ "$HEALTH_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] ||
+  ((HEALTH_ATTEMPTS > 30)); then
+  fail "ASL_GLOVE_SITE_HEALTH_ATTEMPTS must be an integer from 1 to 30."
+  exit 2
+fi
+
+case "${1:-}" in
+  start)
+    shift
+    start_site "$@"
+    ;;
+  stop)
+    shift
+    if (($# != 0)); then
+      usage >&2
+      exit 2
+    fi
+    stop_site
+    ;;
+  status)
+    shift
+    if (($# != 0)); then
+      usage >&2
+      exit 2
+    fi
+    status_site
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
