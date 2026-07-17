@@ -1,17 +1,21 @@
-"""Pure PCM helpers and deterministic utterance segmentation.
+"""R4 microphone capture, pure PCM helpers, and utterance segmentation.
 
-This module deliberately has no microphone, network, persistence, or timing
-side effects. Callers feed one exact PCM frame at a time and execute the
-returned provider actions in order.
+The real microphone adapter shells out to ALSA's ``arecord`` without invoking
+a command shell. The segmentation helpers remain deterministic: callers feed
+one exact PCM frame at a time and execute returned provider actions in order.
 """
 
 from __future__ import annotations
 
+import asyncio
 import math
+import re
 import struct
 from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
-from typing import TypeAlias
+from typing import Any, Protocol, TypeAlias
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +75,285 @@ def _non_negative_number(name: str, value: float) -> float:
     ):
         raise ValueError(f"{name} must be non-negative")
     return float(value)
+
+
+class MicrophoneError(RuntimeError):
+    """A bounded, safe-to-display R4 microphone failure."""
+
+
+class _ProcessByteStream(Protocol):
+    async def read(self, size: int = -1) -> bytes: ...
+
+    async def readexactly(self, size: int) -> bytes: ...
+
+
+class _ArecordProcess(Protocol):
+    stdout: _ProcessByteStream | None
+    stderr: _ProcessByteStream | None
+    returncode: int | None
+
+    def terminate(self) -> None: ...
+
+    def kill(self) -> None: ...
+
+    async def wait(self) -> int: ...
+
+
+ProcessFactory: TypeAlias = Callable[..., Awaitable[_ArecordProcess]]
+WaitFor: TypeAlias = Callable[..., Awaitable[Any]]
+
+_SECRET_ASSIGNMENT = re.compile(
+    r"(?i)\b(authorization|api[\s_-]?key|access[\s_-]?token|token|password|secret)"
+    r"\b\s*[:=]?\s*(?:bearer\s+)?\S+"
+)
+_OPENAI_KEY = re.compile(r"\bsk-[A-Za-z0-9_-]+\b")
+
+
+def _safe_diagnostic(value: str | bytes, *, limit: int = 512) -> str:
+    """Return compact bounded diagnostics with common credential forms redacted."""
+
+    data = value.encode("utf-8", errors="replace") if isinstance(value, str) else value
+    clipped = data[:limit]
+    text = clipped.decode("utf-8", errors="replace")
+    text = _SECRET_ASSIGNMENT.sub(r"\1=[redacted]", text)
+    text = _OPENAI_KEY.sub("[redacted]", text)
+    text = " ".join(text.split())
+    if len(data) > limit:
+        text = f"{text}..."
+    return text
+
+
+class ArecordMicrophone:
+    """Capture exact PCM16 frames from a real ALSA input with no fake fallback."""
+
+    def __init__(
+        self,
+        *,
+        device: str,
+        sample_rate: int = 24_000,
+        frame_ms: int = 20,
+        arecord_executable: str = "arecord",
+        process_factory: ProcessFactory = asyncio.create_subprocess_exec,
+        wait_for: WaitFor = asyncio.wait_for,
+        close_timeout_s: float = 1.0,
+        stderr_limit: int = 512,
+    ) -> None:
+        if not isinstance(device, str) or not device.strip():
+            raise MicrophoneError("The ALSA microphone device must not be blank.")
+        if "\x00" in device:
+            raise MicrophoneError("The ALSA microphone device contains an invalid character.")
+        if not isinstance(arecord_executable, str) or not arecord_executable.strip():
+            raise MicrophoneError("The arecord executable must not be blank.")
+        if "\x00" in arecord_executable:
+            raise MicrophoneError("The arecord executable contains an invalid character.")
+
+        self.sample_rate = _positive_int("sample_rate", sample_rate)
+        self.frame_ms = _positive_int("frame_ms", frame_ms)
+        samples_numerator = self.sample_rate * self.frame_ms
+        if samples_numerator % 1_000:
+            raise ValueError("sample_rate and frame_ms must produce a whole number of samples")
+        self.frame_samples = samples_numerator // 1_000
+        self.frame_bytes = self.frame_samples * 2
+
+        if (
+            isinstance(close_timeout_s, bool)
+            or not isinstance(close_timeout_s, (int, float))
+            or not math.isfinite(close_timeout_s)
+            or close_timeout_s <= 0
+        ):
+            raise ValueError("close_timeout_s must be positive")
+        self.close_timeout_s = float(close_timeout_s)
+        self.stderr_limit = _positive_int("stderr_limit", stderr_limit)
+
+        self.device = device
+        self.arecord_executable = arecord_executable
+        self._process_factory = process_factory
+        self._wait_for = wait_for
+        self._process: _ArecordProcess | None = None
+        self._stderr_task: asyncio.Task[bytes] | None = None
+        self._stderr_bytes = b""
+        self._close_lock = asyncio.Lock()
+        self._closed = False
+
+    @property
+    def command(self) -> tuple[str, ...]:
+        """Return the direct argv used to launch the ALSA recorder."""
+
+        return (
+            self.arecord_executable,
+            "--quiet",
+            "--device",
+            self.device,
+            "--format",
+            "S16_LE",
+            "--channels",
+            "1",
+            "--rate",
+            str(self.sample_rate),
+            "--type",
+            "raw",
+            "--period-size",
+            str(self.frame_samples),
+        )
+
+    async def start(self) -> None:
+        """Start the real recorder once, raising instead of substituting fake audio."""
+
+        if self._process is not None:
+            return
+        if self._closed:
+            raise MicrophoneError("The R4 microphone source has already been closed.")
+
+        try:
+            process = await self._process_factory(
+                *self.command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError:
+            executable = _safe_diagnostic(self.arecord_executable, limit=80)
+            device = _safe_diagnostic(self.device, limit=160)
+            raise MicrophoneError(
+                f"Cannot start {executable} for microphone device '{device}': "
+                "the executable was not found. Install the alsa-utils package on the R4."
+            ) from None
+        except OSError as exc:
+            executable = _safe_diagnostic(self.arecord_executable, limit=80)
+            device = _safe_diagnostic(self.device, limit=160)
+            cause = _safe_diagnostic(str(exc))
+            suffix = f" Cause: {cause}" if cause else ""
+            raise MicrophoneError(
+                f"Cannot start {executable} for microphone device '{device}'.{suffix}"
+            ) from None
+
+        if process.stdout is None or process.stderr is None:
+            with suppress(ProcessLookupError):
+                if process.returncode is None:
+                    process.kill()
+            with suppress(Exception):
+                await process.wait()
+            raise MicrophoneError("arecord did not provide the required audio and error pipes.")
+
+        self._process = process
+        self._stderr_task = asyncio.create_task(self._drain_stderr(process.stderr))
+
+    async def __aenter__(self) -> ArecordMicrophone:
+        await self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: Any,
+    ) -> None:
+        await self.close()
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self.frames()
+
+    async def frames(self) -> AsyncIterator[bytes]:
+        """Yield immutable complete PCM frames in stdout order until stopped."""
+
+        if self._process is None or self._process.stdout is None:
+            raise MicrophoneError("Start the R4 microphone before reading audio frames.")
+
+        stream = self._process.stdout
+        try:
+            while True:
+                try:
+                    frame = await stream.readexactly(self.frame_bytes)
+                except asyncio.IncompleteReadError as exc:
+                    await self._raise_unexpected_end(len(exc.partial))
+                yield bytes(frame)
+        finally:
+            await self.close()
+
+    async def close(self) -> None:
+        """Idempotently stop and reap the recorder, escalating to kill on timeout."""
+
+        async with self._close_lock:
+            process = self._process
+            if process is None:
+                self._closed = True
+                return
+            self._closed = True
+
+            try:
+                if process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        process.terminate()
+                    try:
+                        await self._wait_for(process.wait(), self.close_timeout_s)
+                    except TimeoutError:
+                        with suppress(ProcessLookupError):
+                            if process.returncode is None:
+                                process.kill()
+                        try:
+                            await self._wait_for(process.wait(), self.close_timeout_s)
+                        except TimeoutError:
+                            await process.wait()
+                else:
+                    await process.wait()
+            except asyncio.CancelledError:
+                with suppress(ProcessLookupError):
+                    if process.returncode is None:
+                        process.kill()
+                await process.wait()
+                raise
+            finally:
+                await self._finish_stderr()
+                self._process = None
+
+    async def _drain_stderr(self, stream: _ProcessByteStream) -> bytes:
+        kept = bytearray()
+        while True:
+            chunk = await stream.read(1_024)
+            if not chunk:
+                break
+            remaining = self.stderr_limit - len(kept)
+            if remaining > 0:
+                kept.extend(chunk[:remaining])
+        return bytes(kept)
+
+    async def _finish_stderr(self) -> None:
+        task = self._stderr_task
+        self._stderr_task = None
+        if task is None:
+            return
+        try:
+            self._stderr_bytes = await task
+        except asyncio.CancelledError:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            raise
+
+    async def _raise_unexpected_end(self, partial_bytes: int) -> None:
+        process = self._process
+        if process is None:
+            raise MicrophoneError("The R4 microphone stopped before a complete frame was read.")
+
+        if process.returncode is None:
+            await self.close()
+        else:
+            await process.wait()
+            await self._finish_stderr()
+
+        returncode = process.returncode
+        code_text = "unknown" if returncode is None else str(returncode)
+        device = _safe_diagnostic(self.device, limit=160)
+        stderr = _safe_diagnostic(self._stderr_bytes, limit=self.stderr_limit)
+        partial = (
+            f" Only {partial_bytes} of {self.frame_bytes} bytes were received for the next frame."
+            if partial_bytes
+            else ""
+        )
+        cause = f" ALSA reported: {stderr}" if stderr else ""
+        raise MicrophoneError(
+            f"arecord stopped unexpectedly for microphone device '{device}' "
+            f"(exit code {code_text}).{partial}{cause}"
+        )
 
 
 class PcmUtteranceSegmenter:

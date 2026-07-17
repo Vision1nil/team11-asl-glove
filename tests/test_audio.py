@@ -1,18 +1,344 @@
+import asyncio
 import math
 import struct
 from dataclasses import FrozenInstanceError
+from typing import Any
 
 import pytest
 
 from asl_glove.audio import (
+    ArecordMicrophone,
     AudioAppend,
     AudioClear,
     AudioCommit,
+    MicrophoneError,
     PcmUtteranceSegmenter,
     pcm16_rms,
 )
 
 SAMPLES_PER_FRAME = 480
+BYTES_PER_FRAME = SAMPLES_PER_FRAME * 2
+
+
+class FakeProcess:
+    def __init__(
+        self,
+        *,
+        stdout: asyncio.StreamReader | None = None,
+        stderr: asyncio.StreamReader | None = None,
+        returncode: int | None = None,
+        terminate_exits: bool = True,
+    ) -> None:
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+        self.terminate_exits = terminate_exits
+        self.terminate_calls = 0
+        self.kill_calls = 0
+        self.wait_calls = 0
+        self._exited = asyncio.Event()
+        if returncode is not None:
+            self._exited.set()
+
+    def terminate(self) -> None:
+        self.terminate_calls += 1
+        if self.terminate_exits:
+            self.returncode = -15
+            self._exited.set()
+
+    def kill(self) -> None:
+        self.kill_calls += 1
+        self.returncode = -9
+        self._exited.set()
+
+    async def wait(self) -> int:
+        self.wait_calls += 1
+        await self._exited.wait()
+        assert self.returncode is not None
+        return self.returncode
+
+
+class ProcessFactory:
+    def __init__(
+        self,
+        process: FakeProcess | None = None,
+        *,
+        error: OSError | None = None,
+    ) -> None:
+        self.process = process
+        self.error = error
+        self.calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    async def __call__(self, *argv: object, **kwargs: object) -> FakeProcess:
+        self.calls.append((argv, kwargs))
+        if self.error is not None:
+            raise self.error
+        assert self.process is not None
+        return self.process
+
+
+def reader_with(data: bytes = b"", *, eof: bool = True) -> asyncio.StreamReader:
+    reader = asyncio.StreamReader()
+    if data:
+        reader.feed_data(data)
+    if eof:
+        reader.feed_eof()
+    return reader
+
+
+@pytest.mark.anyio
+async def test_arecord_uses_exact_shell_free_command_and_preserves_device_argument() -> None:
+    device = "plughw:CARD=USB Audio,DEV=0"
+    process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+    )
+    factory = ProcessFactory(process)
+    microphone = ArecordMicrophone(device=device, process_factory=factory)
+
+    await microphone.start()
+
+    assert factory.calls == [
+        (
+            (
+                "arecord",
+                "--quiet",
+                "--device",
+                device,
+                "--format",
+                "S16_LE",
+                "--channels",
+                "1",
+                "--rate",
+                "24000",
+                "--type",
+                "raw",
+                "--period-size",
+                "480",
+            ),
+            {
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+            },
+        )
+    ]
+    assert factory.calls[0][0][3] == device
+
+    await microphone.close()
+
+
+@pytest.mark.anyio
+async def test_arecord_derives_period_and_exact_frame_size_from_rate_and_duration() -> None:
+    frame = b"\x01\x02" * 320
+    process = FakeProcess(
+        stdout=reader_with(frame, eof=False),
+        stderr=reader_with(),
+    )
+    factory = ProcessFactory(process)
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        sample_rate=16_000,
+        frame_ms=20,
+        process_factory=factory,
+    )
+
+    async with microphone:
+        assert await anext(microphone.frames()) == frame
+
+    assert microphone.frame_samples == 320
+    assert microphone.frame_bytes == 640
+    assert factory.calls[0][0][-1] == "320"
+
+
+@pytest.mark.anyio
+async def test_arecord_yields_only_immutable_exact_stdout_frames_in_order() -> None:
+    first = bytes([17]) * BYTES_PER_FRAME
+    second = bytes([23]) * BYTES_PER_FRAME
+    process = FakeProcess(
+        stdout=reader_with(first + second, eof=False),
+        stderr=reader_with(b"this must never become audio"),
+    )
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=ProcessFactory(process),
+    )
+
+    async with microphone:
+        frames = microphone.frames()
+        received = [await anext(frames), await anext(frames)]
+
+    assert received == [first, second]
+    assert all(type(frame) is bytes for frame in received)
+
+
+@pytest.mark.anyio
+async def test_arecord_reports_bounded_sanitized_stderr_on_early_nonzero_exit() -> None:
+    secret = "sk-test-secret-that-must-not-escape"
+    stderr = (
+        b"ALSA lib pcm.c: Unknown PCM USB\n"
+        + f"Authorization: Bearer {secret}\n".encode()
+        + b"x" * 10_000
+    )
+    process = FakeProcess(
+        stdout=reader_with(),
+        stderr=reader_with(stderr),
+        returncode=1,
+    )
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Missing,DEV=0",
+        process_factory=ProcessFactory(process),
+    )
+
+    async with microphone:
+        with pytest.raises(MicrophoneError) as raised:
+            await anext(microphone.frames())
+
+    message = str(raised.value)
+    assert "plughw:CARD=Missing,DEV=0" in message
+    assert "Unknown PCM USB" in message
+    assert "exit code 1" in message
+    assert secret not in message
+    assert "Bearer" not in message
+    assert len(message) < 1_000
+
+
+@pytest.mark.anyio
+async def test_arecord_rejects_short_eof_without_padding_or_simulated_audio() -> None:
+    partial = b"\x07" * 100
+    process = FakeProcess(
+        stdout=reader_with(partial),
+        stderr=reader_with(),
+        returncode=0,
+    )
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=ProcessFactory(process),
+    )
+
+    async with microphone:
+        with pytest.raises(MicrophoneError, match="100 of 960 bytes"):
+            await anext(microphone.frames())
+
+
+@pytest.mark.anyio
+async def test_missing_arecord_is_actionable_sanitized_and_has_no_fallback() -> None:
+    secret = "sk-local-path-secret"
+    factory = ProcessFactory(
+        error=FileNotFoundError(2, f"missing executable beside {secret}", "arecord")
+    )
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=factory,
+    )
+
+    with pytest.raises(MicrophoneError) as raised:
+        await microphone.start()
+
+    message = str(raised.value)
+    assert "arecord" in message
+    assert "alsa-utils" in message
+    assert "plughw:CARD=Mic,DEV=0" in message
+    assert secret not in message
+    assert len(factory.calls) == 1
+    assert raised.value.__suppress_context__ is True
+    assert raised.value.__cause__ is None
+
+
+@pytest.mark.anyio
+async def test_arecord_close_is_idempotent_and_terminates_and_waits_once() -> None:
+    process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+    )
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=ProcessFactory(process),
+    )
+    await microphone.start()
+
+    await microphone.close()
+    await microphone.close()
+
+    assert process.terminate_calls == 1
+    assert process.kill_calls == 0
+    assert process.wait_calls == 1
+
+
+@pytest.mark.anyio
+async def test_arecord_close_escalates_to_kill_and_await_after_timeout() -> None:
+    process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+        terminate_exits=False,
+    )
+    wait_timeouts: list[float] = []
+
+    async def deterministic_wait_for(awaitable: Any, timeout: float) -> Any:
+        wait_timeouts.append(timeout)
+        if len(wait_timeouts) == 1:
+            task = asyncio.create_task(awaitable)
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            raise TimeoutError
+        return await awaitable
+
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=ProcessFactory(process),
+        wait_for=deterministic_wait_for,
+        close_timeout_s=0.25,
+    )
+    await microphone.start()
+
+    await microphone.close()
+
+    assert wait_timeouts == [0.25, 0.25]
+    assert process.terminate_calls == 1
+    assert process.kill_calls == 1
+    assert process.wait_calls == 2
+
+
+@pytest.mark.anyio
+async def test_cancelling_a_blocked_frame_read_closes_and_reaps_arecord() -> None:
+    process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+    )
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=ProcessFactory(process),
+    )
+    await microphone.start()
+    blocked_read = asyncio.create_task(anext(microphone.frames()))
+    await asyncio.sleep(0)
+
+    blocked_read.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await blocked_read
+
+    assert process.terminate_calls == 1
+    assert process.wait_calls == 1
+
+
+@pytest.mark.anyio
+async def test_arecord_context_exit_always_closes_child_after_body_error() -> None:
+    process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+    )
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=ProcessFactory(process),
+    )
+
+    with pytest.raises(RuntimeError, match="body failed"):
+        async with microphone:
+            raise RuntimeError("body failed")
+
+    assert process.terminate_calls == 1
+    assert process.wait_calls == 1
 
 
 def pcm_frame(sample: int) -> bytes:
