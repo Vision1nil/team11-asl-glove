@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import asl_glove.filesystem as filesystem_module
 import asl_glove.recordings as recordings_module
 from asl_glove.protocol import SensorPacket
 from asl_glove.recordings import (
@@ -329,10 +330,10 @@ def test_atomic_publication_uses_platform_no_clobber_rename(
         load_calls.append((name, use_errno))
         return libc
 
-    monkeypatch.setattr(recordings_module.sys, "platform", platform)
-    monkeypatch.setattr(recordings_module.ctypes, "CDLL", load_libc)
+    monkeypatch.setattr(filesystem_module.sys, "platform", platform)
+    monkeypatch.setattr(filesystem_module.ctypes, "CDLL", load_libc)
 
-    recordings_module._atomic_publish_directory(
+    filesystem_module.atomic_publish_directory(
         Path("/tmp/staged"),
         Path("/tmp/published"),
     )
@@ -354,23 +355,23 @@ def test_atomic_publication_converts_native_errno_and_rejects_unsupported_platfo
             return -1
 
     libc = type("FakeLibc", (), {"renameat2": FailingNativeFunction()})()
-    monkeypatch.setattr(recordings_module.sys, "platform", "linux")
-    monkeypatch.setattr(recordings_module.ctypes, "CDLL", lambda *args, **kwargs: libc)
-    monkeypatch.setattr(recordings_module.ctypes, "get_errno", lambda: errno.EEXIST)
+    monkeypatch.setattr(filesystem_module.sys, "platform", "linux")
+    monkeypatch.setattr(filesystem_module.ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(filesystem_module.ctypes, "get_errno", lambda: errno.EEXIST)
 
     with pytest.raises(FileExistsError) as conflict:
-        recordings_module._atomic_publish_directory(Path("source"), Path("destination"))
+        filesystem_module.atomic_publish_directory(Path("source"), Path("destination"))
     assert conflict.value.errno == errno.EEXIST
 
-    monkeypatch.setattr(recordings_module.sys, "platform", "win32")
+    monkeypatch.setattr(filesystem_module.sys, "platform", "win32")
     with pytest.raises(OSError) as unsupported:
-        recordings_module._atomic_publish_directory(Path("source"), Path("destination"))
+        filesystem_module.atomic_publish_directory(Path("source"), Path("destination"))
     assert unsupported.value.errno == errno.ENOSYS
 
-    monkeypatch.setattr(recordings_module.sys, "platform", "linux")
-    monkeypatch.setattr(recordings_module.ctypes, "CDLL", lambda *args, **kwargs: object())
+    monkeypatch.setattr(filesystem_module.sys, "platform", "linux")
+    monkeypatch.setattr(filesystem_module.ctypes, "CDLL", lambda *args, **kwargs: object())
     with pytest.raises(OSError) as missing_symbol:
-        recordings_module._atomic_publish_directory(Path("source"), Path("destination"))
+        filesystem_module.atomic_publish_directory(Path("source"), Path("destination"))
     assert missing_symbol.value.errno == errno.ENOSYS
 
 
