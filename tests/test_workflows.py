@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from legacy_runtime_fixtures import build_legacy_runtime, load_legacy_expectations
 
 from asl_glove.capture import CaptureProgress, CaptureSample, CaptureWindow
 from asl_glove.dataset import scan_dataset
@@ -177,3 +178,40 @@ async def test_model_training_requires_five_clean_recordings_per_class(
         await coordinator.start_model_training()
 
     assert insufficient.value.code == "insufficient_recordings"
+
+
+@pytest.mark.anyio
+async def test_legacy_runtime_preserves_ready_status_and_prediction_payload(
+    tmp_path: Path,
+) -> None:
+    runtime = build_legacy_runtime(tmp_path / "legacy-runtime")
+    expected = load_legacy_expectations()
+    coordinator = WorkflowCoordinator(
+        hub=SensorHub(),
+        capture=FakeCapture(offset=expected["prediction"]["capture_offset"]),
+        data_root=runtime.recording_root,
+        model_root=runtime.model_root,
+    )
+    await coordinator.initialize()
+
+    model_payload = coordinator.model_payload()
+    assert [
+        model_payload["status"],
+        model_payload["code"],
+        model_payload["model_id"],
+        model_payload["stale"],
+    ] == expected["model"]["ready_status"]
+
+    await coordinator.start_prediction()
+    await coordinator.wait_until_idle()
+
+    _, state = await coordinator.hub.snapshot()
+    assert state["prediction"]["confirmed"] == expected["prediction"]["label"]
+    assert state["prediction"]["candidate"] == expected["prediction"]["best_label"]
+    assert state["prediction"]["score"] == pytest.approx(
+        expected["prediction"]["confidence"], rel=0, abs=1e-15
+    )
+    assert state["prediction"]["probabilities"] == pytest.approx(
+        expected["prediction"]["probabilities"], rel=0, abs=1e-15
+    )
+    assert state["workflow"]["status"] == "success"

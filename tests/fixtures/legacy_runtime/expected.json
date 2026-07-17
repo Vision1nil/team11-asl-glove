@@ -1,0 +1,114 @@
+{
+  "feature_count": 10,
+  "feature_names": [
+    "thumb_median",
+    "thumb_std",
+    "index_median",
+    "index_std",
+    "middle_median",
+    "middle_std",
+    "ring_median",
+    "ring_std",
+    "pinky_median",
+    "pinky_std"
+  ],
+  "feature_values": {
+    "legacy-a-00": [
+      0.0645909645909646,
+      0.001408127300936606,
+      0.12564102564102564,
+      0.0014081273009366002,
+      0.1866910866910867,
+      0.0014081273009366002,
+      0.24774114774114775,
+      0.0014081273009366063,
+      0.3087912087912088,
+      0.0014081273009366002
+    ],
+    "legacy-b-00": [
+      0.28437118437118436,
+      0.0014081273009366002,
+      0.3454212454212454,
+      0.0014081273009366002,
+      0.40647130647130647,
+      0.0014081273009366002,
+      0.4675213675213675,
+      0.0014081273009366002,
+      0.5285714285714286,
+      0.0014081273009366002
+    ],
+    "legacy-c-00": [
+      0.5041514041514041,
+      0.0014081273009366002,
+      0.5652014652014652,
+      0.0014081273009366002,
+      0.6262515262515262,
+      0.0014081273009366002,
+      0.6873015873015873,
+      0.0014081273009366002,
+      0.7483516483516484,
+      0.0014081273009366002
+    ]
+  },
+  "fingerprints": {
+    "all_recordings": "0355e536ce48139b08ecd40d4827c8c0593052a736114afba440f73192e4d6ce",
+    "missing_recording": "c6b96d455747707159fc229ade083e32e031b102303ae78fc3f947123107c18f",
+    "mutated_recording": "7e668bae5f78abb1b2dbfd0fbdfb72cc5acca6fef5896c0a1770d99c9f0f8b29"
+  },
+  "model": {
+    "holdout_ids": [
+      "legacy-a-00",
+      "legacy-a-04",
+      "legacy-b-00",
+      "legacy-b-03",
+      "legacy-c-00",
+      "legacy-c-01"
+    ],
+    "model_id": "legacy-model-active",
+    "ready_status": [
+      "ready",
+      "model_ready",
+      "legacy-model-active",
+      false
+    ],
+    "recording_ids": [
+      "legacy-a-00",
+      "legacy-a-01",
+      "legacy-a-02",
+      "legacy-a-03",
+      "legacy-a-04",
+      "legacy-b-00",
+      "legacy-b-01",
+      "legacy-b-02",
+      "legacy-b-03",
+      "legacy-b-04",
+      "legacy-c-00",
+      "legacy-c-01",
+      "legacy-c-02",
+      "legacy-c-03",
+      "legacy-c-04"
+    ],
+    "train_ids": [
+      "legacy-a-01",
+      "legacy-a-02",
+      "legacy-a-03",
+      "legacy-b-01",
+      "legacy-b-02",
+      "legacy-b-04",
+      "legacy-c-02",
+      "legacy-c-03",
+      "legacy-c-04"
+    ]
+  },
+  "prediction": {
+    "best_label": "A",
+    "capture_offset": 10,
+    "confidence": 1.0,
+    "label": "A",
+    "probabilities": {
+      "A": 1.0,
+      "B": 0.0,
+      "C": 0.0
+    }
+  }
+}
