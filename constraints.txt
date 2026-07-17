@@ -1,0 +1,6 @@
+# Lean-model versions shared by development and the R4 runtime.
+# NumPy and scikit-learn have CPython 3.11 manylinux2014 aarch64 wheels;
+# joblib ships a platform-independent Python 3 wheel.
+joblib==1.4.2
+numpy==1.26.4
+scikit-learn==1.5.2

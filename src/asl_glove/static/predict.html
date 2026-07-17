@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light" />
+    <title>Team 11 / Prediction Desk</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script src="/static/workflow.js" defer></script>
+    <script src="/static/predict.js" defer></script>
+  </head>
+  <body class="workflow-page prediction-page">
+    <a class="skip-link" href="#main-content">Skip to prediction controls</a>
+    <header class="masthead workflow-masthead">
+      <div class="identity-block">
+        <p class="eyebrow">TEAM 11 · LIVE CLASSIFIER</p>
+        <h1>Gesture prediction</h1>
+      </div>
+      <nav class="workflow-nav" id="workflow-nav" aria-label="Primary">
+        <a href="/">Signal</a>
+        <a href="/train">Train</a>
+        <a href="/predict" aria-current="page">Predict</a>
+      </nav>
+      <div class="connection-block workflow-connection" aria-live="polite">
+        <span class="status-marker" id="predict-connection-marker" data-state="offline"></span>
+        <div>
+          <strong id="predict-connection-status">Sensor not connected</strong>
+          <span id="predict-source-mode">SERIAL / REAL</span>
+        </div>
+      </div>
+    </header>
+
+    <div class="demo-warning" id="predict-demo-warning" role="status" hidden>
+      <strong>Generated demo data</strong>
+      <span>This result did not come from the physical glove.</span>
+    </div>
+
+    <main class="prediction-shell" id="main-content">
+      <section class="prediction-stage" aria-labelledby="prediction-title">
+        <header class="prediction-heading">
+          <div>
+            <p class="section-index">01 / CLASSIFY</p>
+            <h2 id="prediction-title">Hold one trained hand shape</h2>
+          </div>
+          <p class="quiet-status" id="prediction-readiness" aria-live="polite">Checking readiness</p>
+        </header>
+
+        <div class="prediction-output" aria-live="polite" aria-atomic="true">
+          <span>Predicted gesture</span>
+          <strong id="prediction-result">—</strong>
+          <p>Possible output: A, B, C, or UNCERTAIN</p>
+        </div>
+
+        <div class="prediction-runner">
+          <div class="phase-readout prediction-phase-readout">
+            <span id="prediction-phase">Ready</span>
+            <strong id="prediction-countdown">—</strong>
+          </div>
+          <button class="button-primary predict-button" type="button" id="predict-button" disabled>
+            Start prediction
+          </button>
+        </div>
+
+        <div class="capture-meter prediction-meter">
+          <div class="meter-labels">
+            <span>Hold progress</span>
+            <span id="prediction-sample-count">0 / 30 samples</span>
+          </div>
+          <progress id="prediction-progress" max="30" value="0">0 of 30 samples</progress>
+        </div>
+
+        <p id="prediction-error" class="error-copy prediction-error" role="alert" aria-live="assertive" hidden></p>
+      </section>
+
+      <aside class="prediction-rail" aria-label="Prediction details">
+        <section class="rail-panel model-readiness-panel">
+          <p class="section-index">ACTIVE MODEL</p>
+          <h2 id="prediction-model-status">No model trained</h2>
+          <p id="prediction-model-detail" class="panel-detail">Train A, B, and C before predicting.</p>
+        </section>
+
+        <section class="rail-panel confidence-panel">
+          <p class="section-index">CONFIDENCE</p>
+          <strong id="prediction-confidence" class="confidence-value">—</strong>
+          <p class="panel-detail">Below the acceptance threshold, the result is UNCERTAIN.</p>
+        </section>
+
+        <section class="rail-panel probability-panel">
+          <p class="section-index">CLASS PROBABILITIES</p>
+          <dl class="probability-list">
+            <div><dt>A</dt><dd id="probability-a">—</dd></div>
+            <div><dt>B</dt><dd id="probability-b">—</dd></div>
+            <div><dt>C</dt><dd id="probability-c">—</dd></div>
+          </dl>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="page-footer">
+      <span>R4 LOCAL INSTRUMENT</span>
+      <span id="predict-link-status">Connecting to the dashboard service</span>
+    </footer>
+  </body>
+</html>

@@ -1,0 +1,125 @@
+import json
+
+import pytest
+
+from asl_glove.protocol import (
+    ADC_MAX,
+    FLEX_CHANNELS,
+    SCHEMA_VERSION,
+    UINT32_MAX,
+    SensorPacket,
+    SensorPacketError,
+    parse_sensor_packet,
+)
+
+FIRMWARE_PACKET_LINE = (
+    '{"schema_version":1,"boot_id":305419896,"sequence":4382,"timestamp_ms":87640,'
+    '"flex":[432,618,502,711,355]}\n'
+)
+
+
+def test_valid_firmware_packet_has_named_five_channel_contract() -> None:
+    packet = parse_sensor_packet(FIRMWARE_PACKET_LINE)
+
+    assert packet == SensorPacket(
+        schema_version=1,
+        boot_id=305419896,
+        sequence=4382,
+        timestamp_ms=87640,
+        flex=(432, 618, 502, 711, 355),
+    )
+    assert FLEX_CHANNELS == ("thumb", "index", "middle", "ring", "pinky")
+    assert SCHEMA_VERSION == 1
+    assert ADC_MAX == 4095
+    assert UINT32_MAX == 4_294_967_295
+
+
+def test_packet_is_immutable() -> None:
+    packet = parse_sensor_packet(FIRMWARE_PACKET_LINE)
+
+    with pytest.raises((AttributeError, TypeError)):
+        packet.sequence = 7  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ("not-json\n", "valid JSON object"),
+        ("[]\n", "valid JSON object"),
+        ("\n", "valid JSON object"),
+    ],
+)
+def test_invalid_json_or_non_object_is_actionable(line: str, message: str) -> None:
+    with pytest.raises(SensorPacketError, match=message):
+        parse_sensor_packet(line)
+
+
+def test_unsupported_schema_version_is_rejected() -> None:
+    payload = json.loads(FIRMWARE_PACKET_LINE)
+    payload["schema_version"] = 2
+
+    with pytest.raises(SensorPacketError, match="Unsupported schema_version 2"):
+        parse_sensor_packet(json.dumps(payload))
+
+
+@pytest.mark.parametrize("flex", [[1, 2, 3, 4], [1, 2, 3, 4, 5, 6], "1,2,3,4,5"])
+def test_flex_requires_exactly_five_values(flex: object) -> None:
+    payload = json.loads(FIRMWARE_PACKET_LINE)
+    payload["flex"] = flex
+
+    with pytest.raises(SensorPacketError, match="flex must contain exactly five"):
+        parse_sensor_packet(json.dumps(payload))
+
+
+@pytest.mark.parametrize("value", [-1, ADC_MAX + 1, 4.5, True, "42"])
+def test_each_adc_reading_must_be_a_12_bit_integer(value: object) -> None:
+    payload = json.loads(FIRMWARE_PACKET_LINE)
+    payload["flex"][2] = value
+
+    with pytest.raises(SensorPacketError, match=r"flex\[2\].*integer from 0 to 4095"):
+        parse_sensor_packet(json.dumps(payload))
+
+
+@pytest.mark.parametrize("field", ["schema_version", "boot_id", "sequence", "timestamp_ms", "flex"])
+def test_required_field_is_named_when_missing(field: str) -> None:
+    payload = json.loads(FIRMWARE_PACKET_LINE)
+    del payload[field]
+
+    with pytest.raises(SensorPacketError, match=f"Missing required field: {field}"):
+        parse_sensor_packet(json.dumps(payload))
+
+
+@pytest.mark.parametrize("field", ["boot_id", "sequence", "timestamp_ms"])
+@pytest.mark.parametrize("value", [-1, UINT32_MAX + 1, 1.2, True, "10"])
+def test_device_counters_are_unsigned_32_bit_integers(field: str, value: object) -> None:
+    payload = json.loads(FIRMWARE_PACKET_LINE)
+    payload[field] = value
+
+    with pytest.raises(
+        SensorPacketError, match=rf"{field} must be an integer from 0 to {UINT32_MAX}"
+    ):
+        parse_sensor_packet(json.dumps(payload))
+
+
+def test_unsigned_32_bit_boundary_is_accepted_for_boot_and_counters() -> None:
+    payload = json.loads(FIRMWARE_PACKET_LINE)
+    payload |= {"boot_id": UINT32_MAX, "sequence": UINT32_MAX, "timestamp_ms": UINT32_MAX}
+
+    packet = parse_sensor_packet(json.dumps(payload))
+
+    assert (packet.boot_id, packet.sequence, packet.timestamp_ms) == (UINT32_MAX,) * 3
+
+
+def test_unknown_future_fields_are_ignored() -> None:
+    payload = json.loads(FIRMWARE_PACKET_LINE)
+    payload["device_temperature_c"] = 31.5
+
+    packet = parse_sensor_packet(json.dumps(payload))
+
+    assert packet.sequence == 4382
+    assert not hasattr(packet, "device_temperature_c")
+
+
+def test_unreasonably_large_wire_line_is_rejected_before_json_parsing() -> None:
+    with pytest.raises(SensorPacketError, match="maximum wire length"):
+        parse_sensor_packet("{" + " " * 1024 + "}")

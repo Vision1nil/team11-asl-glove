@@ -2,6 +2,9 @@
 .venv/
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+dist/
 .pytest_cache/
 .ruff_cache/
 .coverage
@@ -12,15 +15,17 @@ data/raw/**
 !data/raw/.gitkeep
 data/calibration/*.json
 !data/calibration/.gitkeep
-models/*.joblib
-models/*.json
+models/**
 !models/.gitkeep
+reports/**
+!reports/.gitkeep
 
 # Local configuration and secrets
 .env
 config.local.json
 
 # Embedded build output
+firmware/**/config.h
 firmware/**/build/
 firmware/**/.pio/
 

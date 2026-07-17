@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light" />
+    <title>Team 11 / Training Desk</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script src="/static/workflow.js" defer></script>
+    <script src="/static/train.js" defer></script>
+  </head>
+  <body class="workflow-page">
+    <a class="skip-link" href="#main-content">Skip to training controls</a>
+    <header class="masthead workflow-masthead">
+      <div class="identity-block">
+        <p class="eyebrow">TEAM 11 · LEAN DATASET</p>
+        <h1>Gesture training</h1>
+      </div>
+      <nav class="workflow-nav" id="workflow-nav" aria-label="Primary">
+        <a href="/">Signal</a>
+        <a href="/train" aria-current="page">Train</a>
+        <a href="/predict">Predict</a>
+      </nav>
+      <div class="connection-block workflow-connection" aria-live="polite">
+        <span class="status-marker" id="train-connection-marker" data-state="offline"></span>
+        <div>
+          <strong id="train-connection-status">Sensor not connected</strong>
+          <span id="train-source-mode">SERIAL / REAL</span>
+        </div>
+      </div>
+    </header>
+
+    <div class="demo-warning" id="train-demo-warning" role="status" hidden>
+      <strong>Generated demo data</strong>
+      <span>Recordings from this source are not physical glove evidence.</span>
+    </div>
+
+    <main class="workflow-shell" id="main-content">
+      <section class="operator-deck" aria-labelledby="capture-title">
+        <div class="runline">
+          <p class="section-index">01 / CAPTURE RUN</p>
+          <p>One label. One steady hold. Thirty readings saved as one recording.</p>
+        </div>
+
+        <section class="session-strip" aria-labelledby="session-title">
+          <div>
+            <p class="field-kicker" id="session-title">Current session</p>
+            <strong id="session-id">No session</strong>
+          </div>
+          <button class="button-secondary fit-button" type="button" id="create-session-button">
+            Create new session
+          </button>
+        </section>
+
+        <section class="capture-bench" aria-labelledby="capture-title">
+          <header class="capture-heading">
+            <div>
+              <p class="section-index">02 / RECORD</p>
+              <h2 id="capture-title">Choose the hand shape</h2>
+            </div>
+            <div class="phase-readout" aria-live="polite" aria-atomic="true">
+              <span id="capture-phase">Ready</span>
+              <strong id="capture-countdown">—</strong>
+            </div>
+          </header>
+
+          <div class="capture-controls">
+            <div class="label-field">
+              <label for="gesture-label">Gesture label</label>
+              <select id="gesture-label" name="label">
+                <option value="A">A</option>
+                <option value="B">B</option>
+                <option value="C">C</option>
+              </select>
+            </div>
+            <button class="button-primary record-button" type="button" id="record-gesture-button" disabled>
+              Record gesture
+            </button>
+          </div>
+
+          <div class="capture-meter">
+            <div class="meter-labels">
+              <span>Capture progress</span>
+              <span id="capture-sample-count">0 / 30 samples</span>
+            </div>
+            <progress id="capture-progress" max="30" value="0">0 of 30 samples</progress>
+          </div>
+        </section>
+
+        <section class="dataset-ledger" aria-labelledby="dataset-title">
+          <header class="ledger-heading">
+            <div>
+              <p class="section-index">03 / DATASET</p>
+              <h2 id="dataset-title">Recording ledger</h2>
+            </div>
+            <p id="dataset-clean-state" class="quiet-status">Waiting for dataset status</p>
+          </header>
+          <div class="class-counts" aria-label="Valid recordings by gesture label">
+            <div><span>A</span><strong id="count-a">0</strong><small>of 5 minimum</small></div>
+            <div><span>B</span><strong id="count-b">0</strong><small>of 5 minimum</small></div>
+            <div><span>C</span><strong id="count-c">0</strong><small>of 5 minimum</small></div>
+          </div>
+        </section>
+
+        <section class="model-bench" aria-labelledby="model-title">
+          <div>
+            <p class="section-index">04 / MODEL</p>
+            <h2 id="model-title">Random Forest checkpoint</h2>
+            <p class="supporting-copy">
+              Training unlocks after the clean dataset has at least five recordings for every label.
+            </p>
+          </div>
+          <button class="button-primary fit-button" type="button" id="train-model-button" disabled>
+            Train model
+          </button>
+        </section>
+      </section>
+
+      <aside class="workflow-rail" aria-label="Training status">
+        <section class="rail-panel system-panel">
+          <p class="section-index">SYSTEM</p>
+          <h2>Run readiness</h2>
+          <dl class="stacked-metrics">
+            <div><dt>Session</dt><dd id="session-readiness">Required</dd></div>
+            <div><dt>Sensor</dt><dd id="sensor-readiness">Waiting</dd></div>
+            <div><dt>Dataset</dt><dd id="dataset-readiness">0 / 15</dd></div>
+          </dl>
+        </section>
+
+        <section class="rail-panel">
+          <p class="section-index">ACTIVE MODEL</p>
+          <h2 id="model-status">No model trained</h2>
+          <dl class="stacked-metrics">
+            <div><dt>Accuracy</dt><dd id="model-accuracy">—</dd></div>
+            <div><dt>Macro F1</dt><dd id="model-macro-f1">—</dd></div>
+            <div><dt>Model ID</dt><dd id="model-id">—</dd></div>
+          </dl>
+        </section>
+
+        <section class="rail-panel operation-panel">
+          <p class="section-index">LAST OPERATION</p>
+          <p id="last-operation" class="operation-copy" aria-live="polite">No operation started</p>
+          <p id="operation-error" class="error-copy" role="alert" aria-live="assertive" hidden></p>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="page-footer">
+      <span>R4 LOCAL INSTRUMENT</span>
+      <span id="train-link-status">Connecting to the dashboard service</span>
+    </footer>
+  </body>
+</html>

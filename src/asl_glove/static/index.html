@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>Team 11 / Flex Signal Desk</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <header class="masthead">
+      <div class="identity-block">
+        <p class="eyebrow">TEAM 11 · ASL GLOVE</p>
+        <h1>Flex signal desk</h1>
+        <nav class="workflow-nav compact-nav" aria-label="Primary">
+          <a href="/" aria-current="page">Signal</a>
+          <a href="/train">Train</a>
+          <a href="/predict">Predict</a>
+        </nav>
+      </div>
+      <div class="connection-block" aria-live="polite">
+        <span class="status-marker" id="connection-marker" data-state="offline"></span>
+        <div>
+          <strong id="connection-status">Not connected</strong>
+          <span id="source-mode">SERIAL / WAITING</span>
+        </div>
+      </div>
+    </header>
+
+    <div class="demo-warning" id="demo-warning" role="status" hidden>
+      <strong>Generated demo data</strong>
+      <span>This is not a connected ESP32. Do not use it as hardware evidence.</span>
+    </div>
+
+    <main class="workspace">
+      <section class="signal-deck" aria-labelledby="signal-title">
+        <header class="section-heading signal-heading">
+          <div>
+            <p class="section-index">01 / LIVE INPUT</p>
+            <h2 id="signal-title">Five-channel flex trace</h2>
+          </div>
+          <dl class="inline-metrics">
+            <div>
+              <dt>Rate</dt>
+              <dd id="packet-rate">— Hz</dd>
+            </div>
+            <div>
+              <dt>Sequence</dt>
+              <dd id="packet-sequence">—</dd>
+            </div>
+            <div>
+              <dt>Missing</dt>
+              <dd id="missing-packets">0</dd>
+            </div>
+          </dl>
+        </header>
+
+        <div class="trace-frame">
+          <canvas
+            id="trace-canvas"
+            width="1200"
+            height="520"
+            aria-label="Live graph of the five flex sensor channels"
+          >
+            Live flex-sensor traces require a browser with Canvas support.
+          </canvas>
+          <div class="trace-key" aria-hidden="true">
+            <span>0</span><span>raw ADC / 12-bit</span><span>4095</span>
+          </div>
+        </div>
+
+        <div class="finger-grid" aria-label="Current finger sensor values">
+          <article class="finger-channel" id="finger-thumb" data-finger="thumb">
+            <span class="channel-number">01</span>
+            <h3>Thumb</h3>
+            <strong class="raw-value" data-value>—</strong>
+            <span class="normalized-value" data-normalized>—</span>
+          </article>
+          <article class="finger-channel" id="finger-index" data-finger="index">
+            <span class="channel-number">02</span>
+            <h3>Index</h3>
+            <strong class="raw-value" data-value>—</strong>
+            <span class="normalized-value" data-normalized>—</span>
+          </article>
+          <article class="finger-channel" id="finger-middle" data-finger="middle">
+            <span class="channel-number">03</span>
+            <h3>Middle</h3>
+            <strong class="raw-value" data-value>—</strong>
+            <span class="normalized-value" data-normalized>—</span>
+          </article>
+          <article class="finger-channel" id="finger-ring" data-finger="ring">
+            <span class="channel-number">04</span>
+            <h3>Ring</h3>
+            <strong class="raw-value" data-value>—</strong>
+            <span class="normalized-value" data-normalized>—</span>
+          </article>
+          <article class="finger-channel" id="finger-pinky" data-finger="pinky">
+            <span class="channel-number">05</span>
+            <h3>Pinky</h3>
+            <strong class="raw-value" data-value>—</strong>
+            <span class="normalized-value" data-normalized>—</span>
+          </article>
+        </div>
+      </section>
+
+      <aside class="control-rail" aria-label="Calibration, collection, and prediction status">
+        <section class="rail-panel" id="calibration-panel">
+          <header class="section-heading compact-heading">
+            <p class="section-index">02 / CALIBRATION</p>
+            <h2>Sensor range</h2>
+          </header>
+          <p class="panel-state" id="calibration-status">No calibration profile loaded</p>
+          <p class="panel-detail" id="calibration-id">ID —</p>
+          <button type="button" disabled title="Calibration controls arrive after live hardware input">
+            Calibrate after wiring
+          </button>
+        </section>
+
+        <section class="rail-panel" id="collection-panel">
+          <header class="section-heading compact-heading">
+            <p class="section-index">03 / RECORDING</p>
+            <h2>Training capture</h2>
+          </header>
+          <dl class="stacked-metrics">
+            <div><dt>State</dt><dd id="collection-state">Idle</dd></div>
+            <div><dt>Label</dt><dd id="collection-label">—</dd></div>
+            <div><dt>Session</dt><dd id="collection-session">—</dd></div>
+            <div><dt>Samples</dt><dd id="collection-count">0</dd></div>
+          </dl>
+        </section>
+
+        <section class="rail-panel prediction-panel" id="prediction-panel">
+          <header class="section-heading compact-heading">
+            <p class="section-index">04 / OUTPUT</p>
+            <h2>Confirmed sign</h2>
+          </header>
+          <div class="confirmed-output" id="confirmed-output" aria-live="polite">—</div>
+          <dl class="stacked-metrics prediction-metrics">
+            <div><dt>Candidate</dt><dd id="prediction-candidate">—</dd></div>
+            <div><dt>Score</dt><dd id="prediction-score">—</dd></div>
+            <div><dt>Stability</dt><dd id="prediction-stability">0 / 0</dd></div>
+            <div><dt>Guard</dt><dd id="prediction-guard">Model unavailable</dd></div>
+          </dl>
+        </section>
+
+        <section class="transport-panel" aria-label="Transport diagnostics">
+          <span>Malformed <strong id="malformed-packets">0</strong></span>
+          <span>Restarts <strong id="restart-count">0</strong></span>
+          <span>Boot <strong id="boot-id">—</strong></span>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="page-footer">
+      <span>R4 LOCAL INSTRUMENT</span>
+      <span id="footer-message">Waiting for the FastAPI/WebSocket stream</span>
+    </footer>
+  </body>
+</html>
