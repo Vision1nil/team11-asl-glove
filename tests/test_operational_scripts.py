@@ -2,6 +2,7 @@ import os
 import stat
 import subprocess
 from pathlib import Path
+from shutil import copyfile
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SERVICE_UNIT = PROJECT_ROOT / "deploy/systemd/asl-glove-dashboard.service"
@@ -28,6 +29,18 @@ def _write_executable(path: Path, content: str) -> None:
     path.chmod(0o755)
 
 
+def _copy_installer_fixture(tmp_path: Path) -> Path:
+    source_root = tmp_path / "installer-source"
+    isolated_installer = source_root / "scripts/install_dashboard_service.sh"
+    isolated_unit = source_root / "deploy/systemd/asl-glove-dashboard.service"
+    isolated_installer.parent.mkdir(parents=True, exist_ok=True)
+    isolated_unit.parent.mkdir(parents=True, exist_ok=True)
+    copyfile(INSTALLER, isolated_installer)
+    copyfile(SERVICE_UNIT, isolated_unit)
+    isolated_installer.chmod(0o755)
+    return isolated_installer
+
+
 def _fake_install_root(
     tmp_path: Path,
     *,
@@ -49,7 +62,7 @@ def _fake_install_root(
 
 def _fake_commands(tmp_path: Path, *, user: str) -> tuple[Path, Path]:
     fake_bin = tmp_path / "fake-bin"
-    fake_bin.mkdir()
+    fake_bin.mkdir(exist_ok=True)
     systemctl_log = tmp_path / "systemctl.log"
     _write_executable(
         fake_bin / "id",
@@ -83,9 +96,10 @@ def _run_installer(
     dry_run: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     assert INSTALLER.is_file()
+    isolated_installer = _copy_installer_fixture(tmp_path)
     fake_bin, systemctl_log = _fake_commands(tmp_path, user=user)
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(exist_ok=True)
     env = os.environ.copy()
     env.update(
         {
@@ -96,18 +110,29 @@ def _run_installer(
             "SYSTEMCTL_LOG": str(systemctl_log),
         }
     )
-    command = [str(INSTALLER)]
+    command = [str(isolated_installer)]
     if dry_run:
         command.append("--dry-run")
     result = subprocess.run(
         command,
-        cwd=PROJECT_ROOT,
+        cwd=isolated_installer.parents[1],
         env=env,
         text=True,
         capture_output=True,
         check=False,
     )
     return result, home, systemctl_log
+
+
+def test_installer_fixture_uses_noncanonical_source_tree(tmp_path: Path) -> None:
+    isolated_installer = _copy_installer_fixture(tmp_path)
+    isolated_root = isolated_installer.parents[1]
+    isolated_unit = isolated_root / "deploy/systemd/asl-glove-dashboard.service"
+
+    assert isolated_installer.resolve() != INSTALLER.resolve()
+    assert isolated_installer.parent != Path("/home/team11/asl-glove/scripts")
+    assert isolated_installer.read_bytes() == INSTALLER.read_bytes()
+    assert isolated_unit.read_bytes() == SERVICE_UNIT.read_bytes()
 
 
 def test_dashboard_user_unit_matches_real_loopback_contract() -> None:
@@ -169,27 +194,15 @@ def test_installer_is_idempotent_and_restarts_an_active_service(tmp_path: Path) 
     first_mtime = installed_unit.stat().st_mtime_ns
     systemctl_log.write_text("", encoding="utf-8")
 
-    env = os.environ.copy()
-    fake_bin = tmp_path / "fake-bin"
-    env.update(
-        {
-            "ASL_GLOVE_INSTALL_TEST_ROOT": str(install_root),
-            "HOME": str(home),
-            "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
-            "SYSTEMCTL_ACTIVE_EXIT": "0",
-            "SYSTEMCTL_LOG": str(systemctl_log),
-        }
-    )
-    second = subprocess.run(
-        [str(INSTALLER)],
-        cwd=PROJECT_ROOT,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
+    second, second_home, second_systemctl_log = _run_installer(
+        tmp_path,
+        install_root=install_root,
+        active_exit=0,
     )
 
     assert second.returncode == 0, second.stderr
+    assert second_home == home
+    assert second_systemctl_log == systemctl_log
     assert installed_unit.stat().st_mtime_ns == first_mtime
     assert "already up to date" in second.stdout
     assert systemctl_log.read_text(encoding="utf-8").splitlines() == [
