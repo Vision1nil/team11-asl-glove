@@ -1,0 +1,133 @@
+"use strict";
+
+const dashboard = window.GloveDashboard;
+const { objectValue, percent, phaseLabel, requestJson, sourceSummary, text, workflowSummary } = dashboard;
+
+const elements = {
+  connectionMarker: document.querySelector("#predict-connection-marker"),
+  connectionStatus: document.querySelector("#predict-connection-status"),
+  sourceMode: document.querySelector("#predict-source-mode"),
+  demoWarning: document.querySelector("#predict-demo-warning"),
+  readiness: document.querySelector("#prediction-readiness"),
+  modelStatus: document.querySelector("#prediction-model-status"),
+  modelDetail: document.querySelector("#prediction-model-detail"),
+  button: document.querySelector("#predict-button"),
+  phase: document.querySelector("#prediction-phase"),
+  countdown: document.querySelector("#prediction-countdown"),
+  progress: document.querySelector("#prediction-progress"),
+  samples: document.querySelector("#prediction-sample-count"),
+  result: document.querySelector("#prediction-result"),
+  confidence: document.querySelector("#prediction-confidence"),
+  probabilityA: document.querySelector("#probability-a"),
+  probabilityB: document.querySelector("#probability-b"),
+  probabilityC: document.querySelector("#probability-c"),
+  error: document.querySelector("#prediction-error"),
+  linkStatus: document.querySelector("#predict-link-status"),
+};
+
+let latestState = {};
+let requestPending = false;
+
+function setError(message = "") {
+  elements.error.hidden = !message;
+  text(elements.error, message, "");
+}
+
+function modelSummary(state) {
+  const model = objectValue(state.model);
+  const status = String(model.status || "missing");
+  const ready = ["ready", "model_ready", "active", "trained"].includes(status.toLowerCase());
+  return {
+    ready,
+    message: model.message || (ready ? "Model ready" : "No model trained"),
+    id: model.model_id || objectValue(model.manifest).model_id || null,
+  };
+}
+
+function probabilityMap(prediction) {
+  const direct = objectValue(prediction.probability_map || prediction.probabilities);
+  if (Object.keys(direct).length) return direct;
+  if (Array.isArray(prediction.probabilities)) {
+    return Object.fromEntries(
+      prediction.probabilities.filter((entry) => Array.isArray(entry) && entry.length === 2),
+    );
+  }
+  return {};
+}
+
+function renderPrediction(state, workflow) {
+  const prediction = objectValue(state.prediction);
+  const resultPayload = objectValue(workflow.result);
+  const result = prediction.label || prediction.result || prediction.confirmed || resultPayload.label || resultPayload.result;
+  const confidence = prediction.confidence ?? prediction.score ?? resultPayload.confidence;
+  const probabilities = probabilityMap(Object.keys(prediction).length ? prediction : resultPayload);
+
+  if (result) {
+    const normalized = String(result).toUpperCase();
+    text(elements.result, normalized);
+    elements.result.dataset.result = normalized;
+  }
+  text(elements.confidence, percent(confidence));
+  text(elements.probabilityA, percent(probabilities.A));
+  text(elements.probabilityB, percent(probabilities.B));
+  text(elements.probabilityC, percent(probabilities.C));
+}
+
+function render(state) {
+  latestState = objectValue(state);
+  const source = sourceSummary(latestState);
+  const workflow = workflowSummary(latestState);
+  const model = modelSummary(latestState);
+
+  elements.connectionMarker.dataset.state = source.live ? "live" : latestState.source?.connected ? "attention" : "offline";
+  text(elements.connectionStatus, source.status);
+  text(elements.sourceMode, source.mode);
+  elements.demoWarning.hidden = !source.simulated;
+
+  text(elements.modelStatus, model.message);
+  text(elements.modelDetail, model.id ? `Model ${model.id}` : "Train A, B, and C before predicting.");
+  text(elements.phase, phaseLabel(workflow.phase));
+  text(elements.countdown, dashboard.countdownLabel(workflow));
+
+  const samples = Math.min(workflow.totalSamples, workflow.sampleCount);
+  elements.progress.max = workflow.totalSamples;
+  elements.progress.value = samples;
+  elements.progress.textContent = `${samples} of ${workflow.totalSamples} samples`;
+  text(elements.samples, `${samples} / ${workflow.totalSamples} samples`);
+  renderPrediction(latestState, workflow);
+
+  const busy = workflow.active || requestPending;
+  elements.button.disabled = busy || !source.live || !model.ready;
+  if (busy) text(elements.readiness, phaseLabel(workflow.phase));
+  else if (!source.live) text(elements.readiness, "Connect the ESP32 sensor stream");
+  else if (!model.ready) text(elements.readiness, "Train a model before predicting");
+  else text(elements.readiness, "Ready for a steady hold");
+
+  if (workflow.status === "error" || workflow.error_code) {
+    setError(workflow.message || "Prediction stopped. Check the glove connection and try again.");
+  } else if (["running", "success"].includes(workflow.status)) {
+    setError();
+  }
+}
+
+async function predictGesture() {
+  setError();
+  requestPending = true;
+  render(latestState);
+  try {
+    await requestJson("/api/captures/prediction", { method: "POST" });
+  } catch (error) {
+    setError(error.message || "Prediction could not start. Check the sensor and model status, then try again.");
+  } finally {
+    requestPending = false;
+    render(latestState);
+  }
+}
+
+elements.button.addEventListener("click", predictGesture);
+dashboard.subscribe(render, ({ link, message }) => {
+  text(elements.linkStatus, message);
+  document.body.dataset.dashboardLink = link;
+});
+render({});
+dashboard.connect();

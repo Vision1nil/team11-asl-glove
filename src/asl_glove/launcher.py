@@ -37,7 +37,11 @@ def build_application(
 ) -> FastAPI:
     settings = load_settings(env_path=env_path, environ=environ, demo=demo)
     source = create_sensor_source(settings)
-    app = create_app(source=source)
+    app = create_app(
+        source=source,
+        data_root=settings.data_root,
+        model_root=settings.model_root,
+    )
     app.state.settings = settings
     return app
 

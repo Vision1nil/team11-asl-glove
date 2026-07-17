@@ -42,6 +42,9 @@ def test_demo_flag_is_explicit_and_builds_simulated_application(tmp_path: Path) 
     assert isinstance(app.state.source, DemoSensorSource)
     assert app.state.source.is_simulated is True
     assert isinstance(app.state.packet_feed, PacketFeed)
+    assert app.state.workflow is not None
+    assert app.state.workflow._data_root == tmp_path / "runtime" / "recordings"
+    assert app.state.workflow._model_root == tmp_path / "runtime" / "models"
 
 
 def test_default_application_refuses_blank_real_serial_port(tmp_path: Path) -> None:

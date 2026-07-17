@@ -15,7 +15,9 @@ from asl_glove.sources import SourceSnapshot
 DashboardState = dict[str, Any]
 LOGGER = logging.getLogger(__name__)
 SOURCE_STATE_KEYS = ("source", "transport", "packet")
-OPERATIONAL_STATE_KEYS = frozenset(("calibration", "collection", "model", "prediction"))
+OPERATIONAL_STATE_KEYS = frozenset(
+    ("calibration", "collection", "dataset", "model", "prediction", "workflow")
+)
 
 
 class DashboardSensorSource(Protocol):
@@ -62,10 +64,22 @@ def default_dashboard_state() -> DashboardState:
             "session_id": None,
             "sample_count": 0,
         },
+        "dataset": {
+            "counts": {"A": 0, "B": 0, "C": 0},
+            "total": 0,
+            "fingerprint": None,
+            "issues": [],
+            "minimum_per_class": 5,
+            "ready_for_training": False,
+        },
         "model": {
             "status": "missing",
+            "code": "model_missing",
+            "model_id": None,
+            "stale": False,
             "model_type": None,
             "message": "No model loaded",
+            "metrics": None,
         },
         "prediction": {
             "candidate": None,
@@ -73,8 +87,20 @@ def default_dashboard_state() -> DashboardState:
             "stable_count": 0,
             "required_count": 0,
             "confirmed": None,
+            "probabilities": {"A": 0.0, "B": 0.0, "C": 0.0},
             "cooldown": False,
             "neutral_required": False,
+        },
+        "workflow": {
+            "status": "idle",
+            "operation": None,
+            "operation_id": None,
+            "phase": None,
+            "sample_count": 0,
+            "required_count": 30,
+            "remaining_ms": 0,
+            "message": "Ready",
+            "error_code": None,
         },
     }
 

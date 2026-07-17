@@ -12,6 +12,14 @@ def test_dashboard_assets_live_inside_the_installable_package() -> None:
     assert (DEFAULT_STATIC_ROOT / "index.html").is_file()
     assert (DEFAULT_STATIC_ROOT / "styles.css").is_file()
     assert (DEFAULT_STATIC_ROOT / "app.js").is_file()
+    for asset in (
+        "train.html",
+        "train.js",
+        "predict.html",
+        "predict.js",
+        "workflow.js",
+    ):
+        assert (DEFAULT_STATIC_ROOT / asset).is_file()
 
 
 def test_setuptools_includes_dashboard_package_data() -> None:
