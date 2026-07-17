@@ -1,4 +1,5 @@
 import tomllib
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -60,6 +61,29 @@ def test_runtime_dependencies_include_websocket_server() -> None:
     dependencies = project["project"]["dependencies"]
 
     assert any(dependency.startswith("websockets") for dependency in dependencies)
+
+
+def test_model_dependencies_match_reproducible_r4_constraints() -> None:
+    project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    dependencies = set(project["project"]["dependencies"])
+    constraints = {
+        line
+        for line in Path("constraints.txt").read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith("#")
+    }
+    expected_pins = {
+        "joblib==1.4.2",
+        "numpy==1.26.4",
+        "scikit-learn==1.5.2",
+    }
+
+    assert expected_pins <= dependencies
+    assert constraints == expected_pins
+    assert {
+        f"joblib=={version('joblib')}",
+        f"numpy=={version('numpy')}",
+        f"scikit-learn=={version('scikit-learn')}",
+    } == expected_pins
 
 
 def test_uvicorn_selects_a_real_websocket_protocol() -> None:

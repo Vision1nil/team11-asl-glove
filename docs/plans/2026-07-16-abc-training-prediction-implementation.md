@@ -33,7 +33,7 @@
 - Modify: `src/asl_glove/sources.py`
 - Create: `tests/test_packet_feed.py`
 - Modify: `tests/test_hub.py`
-- Modify: `tests/test_sources.py`
+- Modify: `tests/test_sensor_sources.py` only if the source timestamp contract needs coverage
 
 **Step 1:** Write failing tests for a bounded packet feed that publishes an immutable packet envelope with monotonic R4 receive time, lets consumers take a cursor and wait for the next envelope, preserves sequence order, does not mistake repeated reads for new packets, and wakes waiters safely.
 
