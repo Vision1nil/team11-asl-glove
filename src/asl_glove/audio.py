@@ -270,6 +270,8 @@ class ArecordMicrophone:
         owner = object()
         async with self._lifecycle_lock:
             if self._process is None or self._process.stdout is None:
+                if self._closed and self._stop_was_intentional:
+                    return
                 raise MicrophoneError("Start the R4 microphone before reading audio frames.")
             if self._frame_owner is not None:
                 raise MicrophoneError("The R4 microphone already has an active frame iterator.")

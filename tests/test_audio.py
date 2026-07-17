@@ -295,6 +295,46 @@ async def test_external_close_ends_an_iterator_suspended_after_a_frame() -> None
 
 
 @pytest.mark.anyio
+async def test_external_close_ends_a_lazy_iterator_that_was_never_advanced() -> None:
+    process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+    )
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=ProcessFactory(process),
+    )
+    await microphone.start()
+    frames = microphone.frames()
+
+    await microphone.close()
+
+    with pytest.raises(StopAsyncIteration):
+        await anext(frames)
+    assert process.returncode == -15
+    assert process.wait_calls == 1
+
+
+@pytest.mark.anyio
+async def test_lazy_iterator_still_rejects_a_microphone_that_was_never_started() -> None:
+    process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+    )
+    factory = ProcessFactory(process)
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=factory,
+    )
+    frames = microphone.frames()
+
+    with pytest.raises(MicrophoneError, match="Start the R4 microphone"):
+        await anext(frames)
+    assert factory.calls == []
+    assert process.terminate_calls == 0
+
+
+@pytest.mark.anyio
 async def test_only_one_frame_iterator_can_own_stdout_at_a_time() -> None:
     process = FakeProcess(
         stdout=reader_with(eof=False),
