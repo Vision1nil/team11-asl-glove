@@ -81,6 +81,55 @@ arduino-cli compile --upload \
 The stable application serial path remains recorded in `.env`; the upload
 device is only for the short flashing operation.
 
+## Standalone MPU-6050 probe
+
+`firmware/imu_probe` is a temporary hardware diagnostic. It scans `0x68` and
+`0x69`, validates WHO_AM_I, applies the planned ranges/filter, and prints all
+six axes at 10 Hz. Every line uses `diagnostic_version`;
+it is not a production sensor stream and must not be connected to the
+dashboard parser.
+
+Compile it without changing the device:
+
+```bash
+arduino-cli compile --profile imu_probe firmware/imu_probe
+```
+
+Only after the carrier voltage and wiring are reviewed, stop the dashboard
+serial source, re-check the live port, upload, and monitor:
+
+```bash
+arduino-cli board list
+export ESP32_UPLOAD_PORT="/dev/<verified-upload-device>"
+arduino-cli compile --upload \
+  --profile imu_probe \
+  --port "$ESP32_UPLOAD_PORT" \
+  firmware/imu_probe
+arduino-cli board list
+export ESP32_RUNTIME_PORT="/dev/<verified-runtime-device>"
+arduino-cli monitor \
+  --port "$ESP32_RUNTIME_PORT" \
+  --config baudrate=115200
+```
+
+The probe must never be left as the application firmware. Restore the verified
+five-flex-sensor build before restarting the dashboard:
+
+```bash
+arduino-cli board list
+export ESP32_UPLOAD_PORT="/dev/<verified-upload-device>"
+arduino-cli compile --upload \
+  --profile flex_v1 \
+  --port "$ESP32_UPLOAD_PORT" \
+  firmware/flex_reader
+arduino-cli board list
+export ESP32_RUNTIME_PORT="/dev/<verified-runtime-device>"
+```
+
+Record the hardware result in
+`docs/hardware/first-imu-checklist.md`; do not commit raw captures, serial
+numbers, or private network details.
+
 ## Wiring probe
 
 `firmware/pin_probe` reads every analog-capable exposed Feather header pin at 10 Hz and emits one JSON object per line. It does not use Wi-Fi or Bluetooth and never configures a header as an output. It is a temporary diagnostic, not an application sensor transport.
