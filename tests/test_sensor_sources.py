@@ -237,14 +237,25 @@ def test_demo_source_is_deterministic_and_visibly_simulated() -> None:
 
 
 def test_source_factory_requires_serial_port_in_real_default_mode() -> None:
-    settings = Settings.from_mapping({})
+    settings = Settings.from_mapping(
+        {
+            "DATA_ROOT": "/tmp/asl-glove-test/recordings",
+            "MODEL_ROOT": "/tmp/asl-glove-test/models",
+        }
+    )
 
     with pytest.raises(SensorSourceError, match="SERIAL_PORT"):
         create_sensor_source(settings)
 
 
 def test_source_factory_creates_demo_only_when_explicitly_configured() -> None:
-    settings = Settings.from_mapping({"SENSOR_SOURCE": "demo"})
+    settings = Settings.from_mapping(
+        {
+            "SENSOR_SOURCE": "demo",
+            "DATA_ROOT": "/tmp/asl-glove-test/recordings",
+            "MODEL_ROOT": "/tmp/asl-glove-test/models",
+        }
+    )
 
     source = create_sensor_source(settings)
 
@@ -253,7 +264,14 @@ def test_source_factory_creates_demo_only_when_explicitly_configured() -> None:
 
 
 def test_source_factory_keeps_serial_mode_when_a_factory_is_injected() -> None:
-    settings = Settings.from_mapping({"SENSOR_SOURCE": "serial", "SERIAL_PORT": "/dev/ttyUSB0"})
+    settings = Settings.from_mapping(
+        {
+            "SENSOR_SOURCE": "serial",
+            "SERIAL_PORT": "/dev/ttyUSB0",
+            "DATA_ROOT": "/tmp/asl-glove-test/recordings",
+            "MODEL_ROOT": "/tmp/asl-glove-test/models",
+        }
+    )
     factory: Callable[..., FakeSerial] = SerialFactory([FakeSerial()])
 
     source = create_sensor_source(settings, serial_factory=factory)

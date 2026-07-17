@@ -12,7 +12,11 @@ from asl_glove.sources import DemoSensorSource, SensorSourceError, SerialSensorS
 
 def write_env(path: Path, source: str = "serial", port: str = "") -> None:
     path.write_text(
-        f"SENSOR_SOURCE={source}\nSERIAL_PORT={port}\nSERIAL_BAUD=115200\n",
+        f"SENSOR_SOURCE={source}\n"
+        f"SERIAL_PORT={port}\n"
+        "SERIAL_BAUD=115200\n"
+        f"DATA_ROOT={path.parent / 'runtime' / 'recordings'}\n"
+        f"MODEL_ROOT={path.parent / 'runtime' / 'models'}\n",
         encoding="utf-8",
     )
 
@@ -89,7 +93,16 @@ def test_model_dependencies_match_reproducible_r4_constraints() -> None:
 
 
 def test_uvicorn_selects_a_real_websocket_protocol() -> None:
-    config = uvicorn.Config(build_application(demo=True, environ={}), ws="auto")
+    config = uvicorn.Config(
+        build_application(
+            demo=True,
+            environ={
+                "DATA_ROOT": "/tmp/asl-glove-test/recordings",
+                "MODEL_ROOT": "/tmp/asl-glove-test/models",
+            },
+        ),
+        ws="auto",
+    )
 
     config.load()
 

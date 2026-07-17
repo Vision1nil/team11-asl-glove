@@ -15,8 +15,7 @@ data/raw/**
 !data/raw/.gitkeep
 data/calibration/*.json
 !data/calibration/.gitkeep
-models/*.joblib
-models/*.json
+models/**
 !models/.gitkeep
 reports/**
 !reports/.gitkeep

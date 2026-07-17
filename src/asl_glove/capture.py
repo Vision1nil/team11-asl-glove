@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from asl_glove.hub import SensorHub
+from asl_glove.lean import ALLOWED_LABELS, REQUIRED_SAMPLES
 from asl_glove.packet_feed import (
     FORWARD_DELTA_LIMIT,
     PacketEnvelope,
@@ -25,11 +26,9 @@ from asl_glove.protocol import (
     parse_sensor_packet,
 )
 
-ALLOWED_LABELS = ("A", "B", "C")
 COUNTDOWN_S = 0.5
 CAPTURE_S = 3.0
 SAMPLE_INTERVAL_S = 0.1
-REQUIRED_SAMPLES = 30
 PACKET_GRACE_S = 0.25
 
 ProgressPhase = Literal["countdown", "recording"]

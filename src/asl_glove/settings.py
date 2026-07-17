@@ -37,6 +37,17 @@ def _positive_int(name: str, value: object | None, default: int) -> int:
     return parsed
 
 
+def _required_absolute_path(name: str, value: object | None) -> Path:
+    text = _text(value)
+    if not text:
+        raise SettingsError(f"{name} is required and must be an absolute path")
+
+    path = Path(text)
+    if not path.is_absolute():
+        raise SettingsError(f"{name} must be an absolute path")
+    return path
+
+
 def _parse_flex_pins(values: Mapping[str, object]) -> tuple[int, int, int, int, int] | None:
     raw = tuple(_text(values.get(name)) for name in FLEX_PIN_NAMES)
     configured = tuple(bool(value) for value in raw)
@@ -63,6 +74,8 @@ def _parse_flex_pins(values: Mapping[str, object]) -> tuple[int, int, int, int, 
 class Settings:
     """Validated process settings shared by commands and the web service."""
 
+    data_root: Path
+    model_root: Path
     sensor_source: str = "serial"
     serial_port: str | None = None
     serial_baud: int = 115200
@@ -82,6 +95,8 @@ class Settings:
             raise SettingsError("WEB_PORT must be between 1 and 65535")
 
         return cls(
+            data_root=_required_absolute_path("DATA_ROOT", values.get("DATA_ROOT")),
+            model_root=_required_absolute_path("MODEL_ROOT", values.get("MODEL_ROOT")),
             sensor_source=source,
             serial_port=_text(values.get("SERIAL_PORT")) or None,
             serial_baud=_positive_int("SERIAL_BAUD", values.get("SERIAL_BAUD"), 115200),

@@ -3,7 +3,13 @@ from datetime import UTC, datetime
 import pytest
 
 from asl_glove.calibration import CalibrationProfile
-from asl_glove.features import FEATURE_NAMES, FeatureError, extract_recording_features
+from asl_glove.features import (
+    FEATURE_NAMES,
+    LEAN_FULL_RANGE_ADC_PROFILE,
+    FeatureError,
+    extract_recording_features,
+    extract_window_features,
+)
 from asl_glove.protocol import SensorPacket
 from asl_glove.recordings import Recording
 
@@ -105,3 +111,66 @@ def test_trim_cannot_remove_the_entire_recording() -> None:
         extract_recording_features(
             make_recording(values), PROFILE, trim_samples=10, minimum_stable_samples=1
         )
+
+
+def test_lean_profile_is_explicitly_the_raw_full_adc_range() -> None:
+    assert (
+        tuple((sensor.straight, sensor.bent) for sensor in LEAN_FULL_RANGE_ADC_PROFILE.sensors)
+        == ((0, 4095),) * 5
+    )
+
+
+def test_shared_window_features_trim_a_30_packet_capture_to_20_samples() -> None:
+    start_transition = [(0, 0, 0, 0, 0)] * 5
+    stable = [(2048, 1024, 3072, 512, 4095)] * 20
+    end_transition = [(4095, 4095, 4095, 4095, 4095)] * 5
+    recording = make_recording(
+        start_transition + stable + end_transition,
+        calibration_id=LEAN_FULL_RANGE_ADC_PROFILE.calibration_id,
+    )
+
+    direct = extract_window_features(recording.packets, LEAN_FULL_RANGE_ADC_PROFILE)
+    wrapped = extract_recording_features(recording, LEAN_FULL_RANGE_ADC_PROFILE)
+
+    assert len(direct) == 10
+    assert wrapped.sample_count == 20
+    assert wrapped.values == direct
+    assert direct == pytest.approx(
+        (
+            2048 / 4095,
+            0.0,
+            1024 / 4095,
+            0.0,
+            3072 / 4095,
+            0.0,
+            512 / 4095,
+            0.0,
+            1.0,
+            0.0,
+        ),
+        abs=1e-15,
+    )
+
+
+def test_window_feature_custom_keywords_match_the_recording_wrapper() -> None:
+    values = [(2048, 1024, 3072, 512, 4095)] * 30
+    recording = make_recording(
+        values,
+        calibration_id=LEAN_FULL_RANGE_ADC_PROFILE.calibration_id,
+    )
+
+    direct = extract_window_features(
+        recording.packets,
+        LEAN_FULL_RANGE_ADC_PROFILE,
+        trim_samples=0,
+        minimum_stable_samples=30,
+    )
+    wrapped = extract_recording_features(
+        recording,
+        LEAN_FULL_RANGE_ADC_PROFILE,
+        trim_samples=0,
+        minimum_stable_samples=30,
+    )
+
+    assert wrapped.sample_count == 30
+    assert direct == wrapped.values
