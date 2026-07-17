@@ -10,7 +10,7 @@ This board is ordered by dependency. A checked software task still requires the 
 - [x] Lock the real Friday path: flex sensors -> ESP32 -> USB serial -> R4 -> FastAPI/WebSocket -> dashboard.
 - [x] Define Checkpoints A, B, and C.
 - [x] Image a new R4 microSD card and restore Raspberry Pi Connect and key-based SSH.
-- [ ] Verify that systemd and current-boot kernel filesystem checks are clean.
+- [x] Verify system services, Raspberry Pi Connect services, and current-boot filesystem/storage checks are clean.
 - [ ] Update the Google master plan (currently blocked because the connected Google account has view-only permission).
 - [ ] Create private GitHub repository `team11-asl-glove`, add `origin`, and push `main`.
 - [ ] Push `feature/esp32-dashboard` and open a draft pull request after Checkpoint A.
@@ -51,11 +51,11 @@ This board is ordered by dependency. A checked software task still requires the 
 ## Checkpoint A: hardware-to-dashboard foundation
 
 - [x] Full Python test suite, Ruff checks, and dashboard contract tests pass locally.
-- [x] App installs in a clean R4 virtual environment and all 293 deployed tests pass.
+- [x] App installs in a clean R4 virtual environment and all 294 deployed tests pass.
 - [x] R4 loopback health endpoint and all three dashboard pages pass an explicit-demo smoke test.
-- [ ] R4 health endpoint and dashboard load from the Mac through an SSH tunnel.
-- [ ] Use a loopback bind plus SSH tunnel by default; expose a LAN bind only as an explicit trusted-network choice.
-- [ ] With hardware attached: firmware compiles/flashes and real serial packets reach the R4 dashboard.
+- [x] R4 health endpoint and dashboard load from the Mac through an SSH tunnel.
+- [x] Use a loopback bind plus SSH tunnel by default; expose a LAN bind only as an explicit trusted-network choice.
+- [x] With hardware attached: firmware compiles/flashes and real serial packets reach the R4 dashboard.
 - [ ] Without hardware attached: the missing device is reported honestly and the remaining hardware proof is listed.
 
 ## Phase 5: A/B/C lean recognition

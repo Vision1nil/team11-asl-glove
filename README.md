@@ -10,11 +10,11 @@ The ESP32 samples five flex-sensor voltage dividers and emits versioned newline-
 
 ## Current status
 
-The R4 has been reimaged with 64-bit Debian 12 and is reachable through Raspberry Pi Connect and key-based SSH. Commit `3b019cb` is deployed at `/home/team11/asl-glove`; its clean Python 3.11 virtual environment passed all 293 application tests on the R4, and `/`, `/train`, `/predict`, and `/api/status` passed an explicit-demo loopback smoke test.
+The R4 has been reimaged with 64-bit Debian 12 and is reachable through Raspberry Pi Connect and key-based SSH. Commit `ce6d8f8` is deployed at `/home/team11/asl-glove`; its clean Python 3.11 virtual environment passes all 294 tests on the R4. The root, training, prediction, and status routes pass both explicit-demo and real-serial smoke checks through a loopback SSH tunnel.
 
 The connected controller is hardware-identified as an Adafruit Feather ESP32-S3 2MB PSRAM at the stable path `/dev/serial/by-id/usb-Adafruit_Feather_ESP32-S3_70:04:1d:ce:00:1c-if00`. The R4 has checksum-verified Arduino CLI 1.5.1 and Espressif core 3.3.10 installed, and the production sketch compiles for the exact `esp32:esp32:adafruit_feather_esp32s3` target.
 
-A temporary read-only `firmware/pin_probe` sketch is currently flashed and emitting valid JSON for the board's exposed analog-capable pins. The remaining hardware checkpoint is to flex each finger, identify the five responsive pins and their order, save those values in ignored `firmware/flex_reader/config.h`, and flash the production five-channel packet firmware. The R4 `.env` already defaults to real serial input; demo data still requires an explicit flag and never replaces a serial failure.
+The tested `firmware/pin_probe` identified the five powered ADC1 inputs as `A5`, `D5`, `D6`, `D9`, and `D10`. Production `firmware/flex_reader` is now flashed with that provisional board-label order and emits valid version-1 five-channel packets at 50 Hz. The R4 dashboard reports `SERIAL / REAL`, a fresh connected source, and zero malformed packets. The remaining hardware checkpoint is to flex each finger independently and confirm or correct the provisional thumb-to-pinky order before collecting A/B/C training data. Demo data still requires an explicit flag and never replaces a serial failure.
 
 ## Local setup
 
