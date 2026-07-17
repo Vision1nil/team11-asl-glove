@@ -123,6 +123,14 @@ def _safe_diagnostic(value: str | bytes, *, limit: int = 512) -> str:
     return text
 
 
+@dataclass(frozen=True, slots=True)
+class _DetachedMicrophoneProcess:
+    process: _ArecordProcess
+    stdout: _ProcessByteStream
+    stderr_task: asyncio.Task[bytes]
+    frame_read_task: asyncio.Task[bytes] | None
+
+
 class ArecordMicrophone:
     """Capture exact PCM16 frames from a real ALSA input with no fake fallback."""
 
@@ -173,7 +181,11 @@ class ArecordMicrophone:
         self._stderr_task: asyncio.Task[bytes] | None = None
         self._stderr_bytes = b""
         self._lifecycle_lock = asyncio.Lock()
+        self._frame_owner: object | None = None
+        self._frame_read_task: asyncio.Task[bytes] | None = None
+        self._cleanup_task: asyncio.Task[None] | None = None
         self._closed = False
+        self._stop_was_intentional = False
 
     @property
     def command(self) -> tuple[str, ...]:
@@ -231,11 +243,7 @@ class ArecordMicrophone:
             ) from None
 
         if process.stdout is None or process.stderr is None:
-            with suppress(ProcessLookupError):
-                if process.returncode is None:
-                    process.kill()
-            with suppress(Exception):
-                await process.wait()
+            await self._dispose_unusable_process(process)
             raise MicrophoneError("arecord did not provide the required audio and error pipes.")
 
         self._process = process
@@ -259,61 +267,163 @@ class ArecordMicrophone:
     async def frames(self) -> AsyncIterator[bytes]:
         """Yield immutable complete PCM frames in stdout order until stopped."""
 
+        owner = object()
         async with self._lifecycle_lock:
             if self._process is None or self._process.stdout is None:
                 raise MicrophoneError("Start the R4 microphone before reading audio frames.")
+            if self._frame_owner is not None:
+                raise MicrophoneError("The R4 microphone already has an active frame iterator.")
+            process = self._process
             stream = self._process.stdout
+            self._frame_owner = owner
 
         try:
             while True:
+                async with self._lifecycle_lock:
+                    if self._process is not process or self._frame_owner is not owner:
+                        return
+                    read_task = asyncio.create_task(stream.readexactly(self.frame_bytes))
+                    self._frame_read_task = read_task
+
                 try:
-                    frame = await stream.readexactly(self.frame_bytes)
+                    frame = await read_task
+                except asyncio.CancelledError:
+                    if await self._session_is_detached(process, owner):
+                        return
+                    raise
                 except asyncio.IncompleteReadError as exc:
-                    await self._raise_unexpected_end(len(exc.partial))
+                    owns_failure = await self._stop(
+                        intentional=False,
+                        expected_process=process,
+                    )
+                    if not owns_failure or await self._intentional_stop_requested():
+                        return
+                    raise self._unexpected_end_error(process, len(exc.partial)) from None
+                finally:
+                    still_active = await self._release_frame_read(
+                        process,
+                        owner,
+                        read_task,
+                    )
+
+                if not still_active:
+                    return
                 yield bytes(frame)
         finally:
+            await self._release_frame_owner(owner)
             await self.close()
 
     async def close(self) -> None:
         """Idempotently stop and reap the recorder, escalating to kill on timeout."""
 
+        await self._stop(intentional=True)
+
+    async def _stop(
+        self,
+        *,
+        intentional: bool,
+        expected_process: _ArecordProcess | None = None,
+    ) -> bool:
+        operation = asyncio.create_task(
+            self._stop_operation(
+                intentional=intentional,
+                expected_process=expected_process,
+            )
+        )
+        return await self._await_operation_before_cancelling(operation)
+
+    async def _stop_operation(
+        self,
+        *,
+        intentional: bool,
+        expected_process: _ArecordProcess | None,
+    ) -> bool:
         async with self._lifecycle_lock:
-            await self._close_locked()
-
-    async def _close_locked(self) -> None:
-        process = self._process
-        if process is None:
             self._closed = True
-            return
-        self._closed = True
+            if intentional:
+                self._stop_was_intentional = True
 
+            owns_failure = (
+                not intentional
+                and expected_process is not None
+                and self._process is expected_process
+            )
+            cleanup_task = self._cleanup_task
+            if self._process is not None and (
+                expected_process is None or self._process is expected_process
+            ):
+                cleanup_task = self._detach_process_locked()
+
+        if cleanup_task is not None:
+            await cleanup_task
+        return owns_failure
+
+    def _detach_process_locked(self) -> asyncio.Task[None]:
+        process = self._process
+        stderr_task = self._stderr_task
+        if process is None or process.stdout is None or stderr_task is None:
+            raise RuntimeError("Microphone lifecycle state is inconsistent")
+
+        detached = _DetachedMicrophoneProcess(
+            process=process,
+            stdout=process.stdout,
+            stderr_task=stderr_task,
+            frame_read_task=self._frame_read_task,
+        )
+        self._process = None
+        self._stderr_task = None
+        self._frame_owner = None
+        self._frame_read_task = None
+        cleanup_task = asyncio.create_task(self._cleanup_process(detached))
+        self._cleanup_task = cleanup_task
+        return cleanup_task
+
+    async def _cleanup_process(self, detached: _DetachedMicrophoneProcess) -> None:
+        await self._cancel_frame_read(detached.frame_read_task)
+        stdout_task = asyncio.create_task(self._drain_stdout(detached.stdout))
+        process = detached.process
+        wait_error: MicrophoneError | None = None
         try:
             if process.returncode is None:
                 with suppress(ProcessLookupError):
                     process.terminate()
-                try:
-                    await self._wait_for(process.wait(), self.close_timeout_s)
-                except TimeoutError:
-                    with suppress(ProcessLookupError):
-                        if process.returncode is None:
-                            process.kill()
-                    try:
-                        await self._wait_for(process.wait(), self.close_timeout_s)
-                    except TimeoutError:
-                        await process.wait()
-            else:
-                await process.wait()
-        except asyncio.CancelledError:
-            with suppress(ProcessLookupError):
-                if process.returncode is None:
-                    process.kill()
-            await process.wait()
-            raise
+            if not await self._bounded_process_wait(process):
+                with suppress(ProcessLookupError):
+                    if process.returncode is None:
+                        process.kill()
+                if not await self._bounded_process_wait(process):
+                    wait_error = MicrophoneError(
+                        "arecord did not exit after it was killed; check the R4 microphone process."
+                    )
         finally:
-            try:
-                await self._finish_stderr()
-            finally:
-                self._process = None
+            await self._finish_stdout(stdout_task)
+            self._stderr_bytes = await self._finish_stderr(detached.stderr_task)
+
+        if wait_error is not None:
+            raise wait_error
+
+    async def _bounded_process_wait(self, process: _ArecordProcess) -> bool:
+        try:
+            await self._wait_for(process.wait(), self.close_timeout_s)
+        except TimeoutError:
+            return False
+        return True
+
+    async def _cancel_frame_read(self, task: asyncio.Task[bytes] | None) -> None:
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    async def _drain_stdout(self, stream: _ProcessByteStream) -> None:
+        while await stream.read(65_536):
+            pass
 
     async def _drain_stderr(self, stream: _ProcessByteStream) -> bytes:
         kept = bytearray()
@@ -326,26 +436,95 @@ class ArecordMicrophone:
                 kept.extend(chunk[:remaining])
         return bytes(kept)
 
-    async def _finish_stderr(self) -> None:
-        task = self._stderr_task
-        self._stderr_task = None
-        if task is None:
-            return
+    async def _finish_stdout(self, task: asyncio.Task[None]) -> None:
         try:
-            self._stderr_bytes = await task
-        except asyncio.CancelledError:
+            async with asyncio.timeout(self.close_timeout_s):
+                await task
+        except (TimeoutError, OSError, RuntimeError):
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
-            raise
 
-    async def _raise_unexpected_end(self, partial_bytes: int) -> None:
-        process = self._process
-        if process is None:
-            raise MicrophoneError("The R4 microphone stopped before a complete frame was read.")
+    async def _finish_stderr(self, task: asyncio.Task[bytes]) -> bytes:
+        try:
+            async with asyncio.timeout(self.close_timeout_s):
+                return await task
+        except (TimeoutError, OSError, RuntimeError):
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            return b""
 
-        await self.close()
+    async def _dispose_unusable_process(self, process: _ArecordProcess) -> None:
+        stdout_task = (
+            asyncio.create_task(self._drain_stdout(process.stdout))
+            if process.stdout is not None
+            else None
+        )
+        stderr_task = (
+            asyncio.create_task(self._drain_stderr(process.stderr))
+            if process.stderr is not None
+            else None
+        )
+        with suppress(ProcessLookupError):
+            if process.returncode is None:
+                process.kill()
+        await self._bounded_process_wait(process)
+        if stdout_task is not None:
+            await self._finish_stdout(stdout_task)
+        if stderr_task is not None:
+            await self._finish_stderr(stderr_task)
 
+    async def _release_frame_read(
+        self,
+        process: _ArecordProcess,
+        owner: object,
+        task: asyncio.Task[bytes],
+    ) -> bool:
+        async with self._lifecycle_lock:
+            if self._frame_read_task is task:
+                self._frame_read_task = None
+            return self._process is process and self._frame_owner is owner
+
+    async def _release_frame_owner(self, owner: object) -> None:
+        async with self._lifecycle_lock:
+            if self._frame_owner is owner:
+                self._frame_owner = None
+
+    async def _session_is_detached(
+        self,
+        process: _ArecordProcess,
+        owner: object,
+    ) -> bool:
+        async with self._lifecycle_lock:
+            return self._process is not process or self._frame_owner is not owner
+
+    async def _intentional_stop_requested(self) -> bool:
+        async with self._lifecycle_lock:
+            return self._stop_was_intentional
+
+    async def _await_operation_before_cancelling(
+        self,
+        operation: asyncio.Task[bool],
+    ) -> bool:
+        cancellation_requested = False
+        while not operation.done():
+            try:
+                await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                cancellation_requested = True
+
+        if cancellation_requested:
+            with suppress(asyncio.CancelledError, Exception):
+                operation.result()
+            raise asyncio.CancelledError
+        return operation.result()
+
+    def _unexpected_end_error(
+        self,
+        process: _ArecordProcess,
+        partial_bytes: int,
+    ) -> MicrophoneError:
         returncode = process.returncode
         code_text = "unknown" if returncode is None else str(returncode)
         device = _safe_diagnostic(self.device, limit=160)
@@ -356,7 +535,7 @@ class ArecordMicrophone:
             else ""
         )
         cause = f" ALSA reported: {stderr}" if stderr else ""
-        raise MicrophoneError(
+        return MicrophoneError(
             f"arecord stopped unexpectedly for microphone device '{device}' "
             f"(exit code {code_text}).{partial}{cause}"
         )

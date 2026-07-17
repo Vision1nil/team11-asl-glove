@@ -43,18 +43,81 @@ class FakeProcess:
     def terminate(self) -> None:
         self.terminate_calls += 1
         if self.terminate_exits:
-            self.returncode = -15
-            self._exited.set()
+            self._exit(-15)
 
     def kill(self) -> None:
         self.kill_calls += 1
-        self.returncode = -9
+        self._exit(-9)
+
+    def _exit(self, returncode: int) -> None:
+        self.returncode = returncode
+        for stream in (self.stdout, self.stderr):
+            if isinstance(stream, asyncio.StreamReader) and not stream._eof:
+                stream.feed_eof()
         self._exited.set()
 
     async def wait(self) -> int:
         self.wait_calls += 1
         await self._exited.wait()
         assert self.returncode is not None
+        return self.returncode
+
+
+class BackpressuredStdout:
+    def __init__(self, total_bytes: int) -> None:
+        self.total_bytes = total_bytes
+        self.remaining_bytes = total_bytes
+        self.bytes_read = 0
+        self.read_calls = 0
+        self.drained = asyncio.Event()
+
+    async def read(self, size: int = -1) -> bytes:
+        self.read_calls += 1
+        await asyncio.sleep(0)
+        if self.remaining_bytes == 0:
+            self.drained.set()
+            return b""
+        read_size = self.remaining_bytes if size < 0 else min(size, self.remaining_bytes)
+        self.remaining_bytes -= read_size
+        self.bytes_read += read_size
+        if self.remaining_bytes == 0:
+            self.drained.set()
+        return b"\x05" * read_size
+
+    async def readexactly(self, size: int) -> bytes:
+        data = await self.read(size)
+        if len(data) != size:
+            raise asyncio.IncompleteReadError(data, size)
+        return data
+
+
+class BackpressuredProcess(FakeProcess):
+    def __init__(self, *, total_stdout_bytes: int) -> None:
+        super().__init__(
+            stdout=None,
+            stderr=reader_with(),
+            terminate_exits=False,
+        )
+        self.stdout = BackpressuredStdout(total_stdout_bytes)
+        self._exit_requested = asyncio.Event()
+        self._forced_exit = False
+
+    def terminate(self) -> None:
+        self.terminate_calls += 1
+        self._exit_requested.set()
+
+    def kill(self) -> None:
+        self.kill_calls += 1
+        self._forced_exit = True
+        self._exit_requested.set()
+
+    async def wait(self) -> int:
+        self.wait_calls += 1
+        await self._exit_requested.wait()
+        if not self._forced_exit:
+            await self.stdout.drained.wait()
+        self.returncode = -9 if self._forced_exit else -15
+        self._exited.set()
         return self.returncode
 
 
@@ -187,6 +250,76 @@ async def test_arecord_yields_only_immutable_exact_stdout_frames_in_order() -> N
 
 
 @pytest.mark.anyio
+async def test_external_close_ends_a_blocked_frame_iterator_without_exit_error() -> None:
+    process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+    )
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=ProcessFactory(process),
+    )
+    await microphone.start()
+    frames = microphone.frames()
+    blocked_frame = asyncio.create_task(anext(frames))
+    await asyncio.sleep(0)
+
+    await microphone.close()
+
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(blocked_frame, timeout=0.2)
+    assert process.returncode == -15
+    assert process.wait_calls == 1
+
+
+@pytest.mark.anyio
+async def test_external_close_ends_an_iterator_suspended_after_a_frame() -> None:
+    frame = b"\x11" * BYTES_PER_FRAME
+    process = FakeProcess(
+        stdout=reader_with(frame, eof=False),
+        stderr=reader_with(),
+    )
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=ProcessFactory(process),
+    )
+    await microphone.start()
+    frames = microphone.frames()
+    assert await anext(frames) == frame
+
+    await microphone.close()
+
+    with pytest.raises(StopAsyncIteration):
+        await anext(frames)
+    assert process.returncode == -15
+
+
+@pytest.mark.anyio
+async def test_only_one_frame_iterator_can_own_stdout_at_a_time() -> None:
+    process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+    )
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=ProcessFactory(process),
+    )
+    await microphone.start()
+    first_frames = microphone.frames()
+    first_read = asyncio.create_task(anext(first_frames))
+    await asyncio.sleep(0)
+    second_frames = microphone.frames()
+
+    try:
+        with pytest.raises(MicrophoneError, match="already has an active frame iterator"):
+            await anext(second_frames)
+        assert first_read.done() is False
+    finally:
+        await microphone.close()
+        await asyncio.gather(first_read, return_exceptions=True)
+
+
+@pytest.mark.anyio
 async def test_arecord_reports_bounded_sanitized_stderr_on_early_nonzero_exit() -> None:
     secret = "sk-test-secret-that-must-not-escape"
     stderr = (
@@ -277,6 +410,41 @@ async def test_arecord_close_is_idempotent_and_terminates_and_waits_once() -> No
     assert process.terminate_calls == 1
     assert process.kill_calls == 0
     assert process.wait_calls == 1
+
+
+@pytest.mark.anyio
+async def test_close_drains_backpressured_stdout_before_reaping_process() -> None:
+    process = BackpressuredProcess(total_stdout_bytes=256 * 1_024)
+    wait_timeouts: list[float] = []
+
+    async def cooperative_wait_for(awaitable: Any, timeout: float) -> Any:
+        wait_timeouts.append(timeout)
+        task = asyncio.create_task(awaitable)
+        for _ in range(32):
+            await asyncio.sleep(0)
+            if task.done():
+                return task.result()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        raise TimeoutError
+
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=ProcessFactory(process),
+        wait_for=cooperative_wait_for,
+        close_timeout_s=0.25,
+    )
+    await microphone.start()
+
+    await microphone.close()
+
+    assert process.stdout.drained.is_set()
+    assert process.stdout.bytes_read == process.stdout.total_bytes
+    assert process.stdout.read_calls >= 2
+    assert process.terminate_calls == 1
+    assert process.kill_calls == 0
+    assert wait_timeouts == [0.25]
 
 
 @pytest.mark.anyio
@@ -404,6 +572,60 @@ async def test_arecord_close_escalates_to_kill_and_await_after_timeout() -> None
     assert process.terminate_calls == 1
     assert process.kill_calls == 1
     assert process.wait_calls == 2
+
+
+@pytest.mark.anyio
+async def test_cancelling_close_waits_for_kill_and_reap_before_propagating() -> None:
+    process = FakeProcess(
+        stdout=reader_with(eof=False),
+        stderr=reader_with(),
+        terminate_exits=False,
+    )
+    first_wait_started = asyncio.Event()
+    release_first_timeout = asyncio.Event()
+    wait_calls = 0
+
+    async def controlled_wait_for(awaitable: Any, timeout: float) -> Any:
+        nonlocal wait_calls
+        wait_calls += 1
+        task = asyncio.create_task(awaitable)
+        if wait_calls == 1:
+            first_wait_started.set()
+            try:
+                await release_first_timeout.wait()
+            except asyncio.CancelledError:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                raise
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            raise TimeoutError
+        return await task
+
+    microphone = ArecordMicrophone(
+        device="plughw:CARD=Mic,DEV=0",
+        process_factory=ProcessFactory(process),
+        wait_for=controlled_wait_for,
+        close_timeout_s=0.25,
+    )
+    await microphone.start()
+    close_task = asyncio.create_task(microphone.close())
+    await first_wait_started.wait()
+
+    close_task.cancel()
+    await asyncio.sleep(0)
+    assert close_task.done() is False
+    release_first_timeout.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(close_task, timeout=0.2)
+    assert process.terminate_calls == 1
+    assert process.kill_calls == 1
+    assert process.wait_calls == 2
+    assert process.returncode == -9
+    assert microphone._process is None
 
 
 @pytest.mark.anyio
