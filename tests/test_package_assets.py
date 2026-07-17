@@ -1,4 +1,5 @@
 import tomllib
+from os import X_OK, access
 from pathlib import Path
 
 import asl_glove
@@ -26,3 +27,12 @@ def test_setuptools_includes_dashboard_package_data() -> None:
     project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
 
     assert "static/*" in project["tool"]["setuptools"]["package-data"]["asl_glove"]
+
+
+def test_required_operational_artifacts_are_present() -> None:
+    service_unit = Path("deploy/systemd/asl-glove-dashboard.service")
+    installer = Path("scripts/install_dashboard_service.sh")
+
+    assert service_unit.is_file()
+    assert installer.is_file()
+    assert access(installer, X_OK)

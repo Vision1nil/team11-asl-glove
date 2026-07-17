@@ -43,7 +43,28 @@ The current R4 layout is:
 /home/team11/asl-glove-runtime/models     generated model artifacts
 ```
 
-Run the configured real serial path on the R4:
+The repository includes a user-level systemd unit and installer for stable dashboard
+startup. The checked-in user service is not installed or started automatically. After
+this change is merged into the canonical R4 checkout, preview and perform the
+installation deliberately:
+
+```bash
+cd /home/team11/asl-glove
+scripts/install_dashboard_service.sh --dry-run
+scripts/install_dashboard_service.sh
+```
+
+The installer validates the `team11` user, canonical repository, and virtual
+environment; installs only under `${HOME}/.config/systemd/user`; and leaves local
+configuration untouched. Inspect the resulting user service with:
+
+```bash
+systemctl --user status asl-glove-dashboard.service --no-pager
+journalctl --user-unit asl-glove-dashboard.service --follow
+```
+
+Until that installer is deliberately run, the current manual command for the
+configured real serial path remains:
 
 ```bash
 cd /home/team11/asl-glove
