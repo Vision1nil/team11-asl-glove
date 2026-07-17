@@ -1,0 +1,736 @@
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from asl_glove.capture import (
+    ALLOWED_LABELS,
+    CAPTURE_S,
+    COUNTDOWN_S,
+    PACKET_GRACE_S,
+    REQUIRED_SAMPLES,
+    SAMPLE_INTERVAL_S,
+    CaptureController,
+    CaptureError,
+    CaptureProgress,
+    validate_training_label,
+)
+from asl_glove.hub import SensorHub, default_dashboard_state
+from asl_glove.packet_feed import PacketEnvelope, PacketFeed, PacketFeedClosed, PacketFeedOverrun
+from asl_glove.protocol import UINT32_MAX, SensorPacket
+
+CLOCK_START = 100.0
+CAPTURE_START = CLOCK_START + COUNTDOWN_S
+
+
+def packet(
+    sequence: int,
+    *,
+    boot_id: int = 7,
+    timestamp_ms: int | None = None,
+) -> SensorPacket:
+    return SensorPacket(
+        schema_version=1,
+        boot_id=boot_id,
+        sequence=sequence,
+        timestamp_ms=sequence * 20 if timestamp_ms is None else timestamp_ms,
+        flex=(100, 200, 300, 400, 500),
+    )
+
+
+def dashboard_state(
+    current: SensorPacket | None = None,
+    *,
+    connected: bool = True,
+    stale: bool = False,
+) -> dict[str, object]:
+    state = default_dashboard_state()
+    state["source"] = state["source"] | {
+        "connected": connected,
+        "stale": stale,
+        "last_error": None,
+    }
+    current = packet(0) if current is None and connected and not stale else current
+    state["packet"] = (
+        None
+        if current is None
+        else {
+            "boot_id": current.boot_id,
+            "sequence": current.sequence,
+            "timestamp_ms": current.timestamp_ms,
+            "flex": list(current.flex),
+        }
+    )
+    return state
+
+
+async def change_source(
+    hub: SensorHub,
+    *,
+    connected: bool,
+    stale: bool,
+) -> None:
+    _, state = await hub.snapshot()
+    state["source"] = state["source"] | {"connected": connected, "stale": stale}
+    await hub.publish(state)
+
+
+class ManualClock:
+    def __init__(self, *, sleep_hook: Callable[[], Awaitable[None]] | None = None) -> None:
+        self.now = CLOCK_START
+        self.sleep_calls: list[float] = []
+        self.sleep_hook = sleep_hook
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, delay: float) -> None:
+        self.sleep_calls.append(delay)
+        self.now += delay
+        if self.sleep_hook is not None:
+            await self.sleep_hook()
+
+
+class ScriptedFeed:
+    def __init__(
+        self,
+        events: list[PacketEnvelope | BaseException],
+        clock: ManualClock,
+        *,
+        on_return: dict[int, Callable[[], Awaitable[None]]] | None = None,
+        on_empty: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        self.events = list(events)
+        self.clock = clock
+        self.mark_times: list[float] = []
+        self.wait_calls: list[tuple[int, float]] = []
+        self.on_return = on_return or {}
+        self.on_empty = on_empty
+
+    async def mark(self) -> int:
+        self.mark_times.append(self.clock())
+        return 0
+
+    async def wait_next(self, *, after_cursor: int, not_before: float) -> PacketEnvelope:
+        self.wait_calls.append((after_cursor, not_before))
+        while self.events:
+            event = self.events.pop(0)
+            if isinstance(event, BaseException):
+                raise event
+            if event.cursor <= after_cursor or event.received_at < not_before:
+                continue
+            hook = self.on_return.get(event.cursor)
+            if hook is not None:
+                await hook()
+            return event
+        if self.on_empty is not None:
+            await self.on_empty()
+        raise TimeoutError
+
+
+class ManualWaitFor:
+    def __init__(self, clock: ManualClock) -> None:
+        self.clock = clock
+        self.timeouts: list[float] = []
+
+    async def __call__(
+        self,
+        awaitable: Awaitable[PacketEnvelope],
+        *,
+        timeout: float,
+    ) -> PacketEnvelope:
+        self.timeouts.append(timeout)
+        started_at = self.clock()
+        try:
+            result = await awaitable
+        except TimeoutError:
+            self.clock.now += timeout
+            raise
+        elapsed = max(0.0, result.received_at - started_at)
+        if elapsed > timeout:
+            self.clock.now += timeout
+            raise TimeoutError
+        self.clock.now = max(self.clock(), result.received_at)
+        return result
+
+
+class BackwardThenForwardWaitFor:
+    """Drive a real feed while proving its filtered packet reaches capture via hub state."""
+
+    def __init__(self, feed: PacketFeed, hub: SensorHub, clock: ManualClock) -> None:
+        self.feed = feed
+        self.hub = hub
+        self.clock = clock
+        self.call_count = 0
+        self.backward_result: PacketEnvelope | None = None
+
+    async def __call__(
+        self,
+        awaitable: Awaitable[PacketEnvelope],
+        *,
+        timeout: float,
+    ) -> PacketEnvelope:
+        del timeout
+        self.call_count += 1
+        received_at = CAPTURE_START + self.call_count * SAMPLE_INTERVAL_S
+        current = packet(10 + self.call_count)
+
+        if self.call_count == 1:
+            self.backward_result = await self.feed.publish(packet(9), received_at)
+
+        _, state = await self.hub.snapshot()
+        state["transport"] = state["transport"] | {"out_of_order_packets": 6}
+        state["packet"] = {
+            "boot_id": current.boot_id,
+            "sequence": current.sequence,
+            "timestamp_ms": current.timestamp_ms,
+            "flex": list(current.flex),
+        }
+        await self.hub.publish(state)
+        await self.feed.publish(current, received_at)
+
+        result = await awaitable
+        self.clock.now = max(self.clock(), result.received_at)
+        return result
+
+
+class ProgressLog:
+    def __init__(self) -> None:
+        self.events: list[CaptureProgress] = []
+
+    async def __call__(self, progress: CaptureProgress) -> None:
+        self.events.append(progress)
+
+
+def envelopes(
+    *,
+    capture_start: float = CAPTURE_START,
+    jitter: Callable[[int], float] | None = None,
+    boot_id: int = 7,
+) -> list[PacketEnvelope]:
+    return [
+        PacketEnvelope(
+            cursor=index,
+            received_at=(
+                capture_start + index * SAMPLE_INTERVAL_S + (jitter(index) if jitter else 0)
+            ),
+            packet=packet(index, boot_id=boot_id),
+        )
+        for index in range(1, REQUIRED_SAMPLES + 1)
+    ]
+
+
+def controller_for(
+    feed: ScriptedFeed,
+    hub: SensorHub,
+    clock: ManualClock,
+) -> tuple[CaptureController, ManualWaitFor]:
+    waiter = ManualWaitFor(clock)
+    return (
+        CaptureController(
+            feed,
+            hub,
+            monotonic=clock,
+            sleep=clock.sleep,
+            wait_for=waiter,
+        ),
+        waiter,
+    )
+
+
+def test_capture_contract_constants_are_fixed_for_the_lean_prototype() -> None:
+    assert ALLOWED_LABELS == ("A", "B", "C")
+    assert COUNTDOWN_S == 0.5
+    assert CAPTURE_S == 3.0
+    assert SAMPLE_INTERVAL_S == 0.1
+    assert REQUIRED_SAMPLES == 30
+    assert PACKET_GRACE_S == 0.25
+
+
+@pytest.mark.parametrize("label", ALLOWED_LABELS)
+def test_training_labels_accept_only_the_three_exact_letters(label: str) -> None:
+    assert validate_training_label(label) == label
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["a", " A", "A ", "", "D", None, 1, True],
+    ids=[
+        "lowercase",
+        "leading-space",
+        "trailing-space",
+        "blank",
+        "other",
+        "none",
+        "number",
+        "bool",
+    ],
+)
+def test_training_labels_reject_every_value_outside_the_exact_contract(label: object) -> None:
+    with pytest.raises(ValueError, match="A, B, or C"):
+        validate_training_label(label)
+
+
+@pytest.mark.anyio
+async def test_countdown_finishes_before_the_feed_cursor_is_marked() -> None:
+    clock = ManualClock()
+    feed = ScriptedFeed(envelopes(), clock)
+    capture, _ = controller_for(feed, SensorHub(dashboard_state()), clock)
+
+    await capture.capture_window()
+
+    assert clock.sleep_calls == [COUNTDOWN_S]
+    assert feed.mark_times == [CAPTURE_START]
+
+
+@pytest.mark.anyio
+async def test_capture_returns_exactly_thirty_packets_on_absolute_deadlines() -> None:
+    clock = ManualClock()
+    feed = ScriptedFeed(envelopes(), clock)
+    capture, _ = controller_for(feed, SensorHub(dashboard_state()), clock)
+
+    window = await capture.capture_window()
+
+    expected_deadlines = [CAPTURE_START + index * SAMPLE_INTERVAL_S for index in range(1, 31)]
+    assert window.started_at == CAPTURE_START
+    assert len(window.samples) == REQUIRED_SAMPLES
+    assert [sample.deadline_at for sample in window.samples] == pytest.approx(expected_deadlines)
+    assert window.packets == tuple(sample.packet for sample in window.samples)
+    assert window.samples[-1].deadline_at == pytest.approx(CAPTURE_START + CAPTURE_S)
+    assert window.samples[-1].received_at - window.samples[0].received_at == pytest.approx(2.9)
+    with pytest.raises(FrozenInstanceError):
+        window.started_at = 0.0  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        window.samples[0].received_at = 0.0  # type: ignore[misc]
+    assert not hasattr(window, "__dict__")
+    assert not hasattr(window.samples[0], "__dict__")
+
+
+@pytest.mark.anyio
+async def test_capture_chooses_the_earliest_packet_at_or_after_each_deadline() -> None:
+    clock = ManualClock()
+    events = [
+        PacketEnvelope(1, CAPTURE_START + 0.05, packet(1)),
+        PacketEnvelope(2, CAPTURE_START + 0.11, packet(2)),
+        *[
+            PacketEnvelope(index + 1, CAPTURE_START + index * 0.1, packet(index + 1))
+            for index in range(2, 31)
+        ],
+    ]
+    feed = ScriptedFeed(events, clock)
+    capture, _ = controller_for(feed, SensorHub(dashboard_state()), clock)
+
+    window = await capture.capture_window()
+
+    assert window.samples[0].packet.sequence == 2
+    assert window.samples[0].received_at == pytest.approx(CAPTURE_START + 0.11)
+
+
+@pytest.mark.anyio
+async def test_packet_jitter_does_not_accumulate_into_deadline_drift() -> None:
+    clock = ManualClock()
+    feed = ScriptedFeed(envelopes(jitter=lambda index: (index % 3) * 0.012), clock)
+    capture, _ = controller_for(feed, SensorHub(dashboard_state()), clock)
+
+    window = await capture.capture_window()
+
+    assert [sample.deadline_at for sample in window.samples] == pytest.approx(
+        [CAPTURE_START + index * 0.1 for index in range(1, 31)]
+    )
+    assert [deadline for _, deadline in feed.wait_calls] == pytest.approx(
+        [CAPTURE_START + index * 0.1 for index in range(1, 31)]
+    )
+
+
+@pytest.mark.anyio
+async def test_initial_recording_publication_delay_shifts_the_entire_capture_budget() -> None:
+    publication_delay = 0.2
+    expected_start = CAPTURE_START + publication_delay
+    clock = ManualClock()
+    feed = ScriptedFeed(envelopes(capture_start=expected_start), clock)
+    capture, _ = controller_for(feed, SensorHub(dashboard_state()), clock)
+
+    async def delayed_progress(progress: CaptureProgress) -> None:
+        if progress.phase == "recording" and progress.sample_count == 0:
+            clock.now += publication_delay
+
+    window = await capture.capture_window(on_progress=delayed_progress)
+
+    assert window.started_at == pytest.approx(expected_start)
+    assert [sample.deadline_at for sample in window.samples] == pytest.approx(
+        [expected_start + index * SAMPLE_INTERVAL_S for index in range(1, 31)]
+    )
+
+
+@pytest.mark.anyio
+async def test_per_sample_progress_delay_does_not_move_absolute_deadlines() -> None:
+    clock = ManualClock()
+    feed = ScriptedFeed(envelopes(), clock)
+    capture, _ = controller_for(feed, SensorHub(dashboard_state()), clock)
+
+    async def delayed_progress(progress: CaptureProgress) -> None:
+        if progress.phase == "recording" and progress.sample_count > 0:
+            clock.now += 0.03
+
+    window = await capture.capture_window(on_progress=delayed_progress)
+
+    assert len(window.samples) == REQUIRED_SAMPLES
+    assert [sample.deadline_at for sample in window.samples] == pytest.approx(
+        [CAPTURE_START + index * SAMPLE_INTERVAL_S for index in range(1, 31)]
+    )
+
+
+@pytest.mark.anyio
+async def test_feed_is_marked_before_recording_publication_and_baseline_follows_it() -> None:
+    hub = SensorHub(dashboard_state(packet(0, boot_id=7)))
+    clock = ManualClock()
+    feed = ScriptedFeed(envelopes(boot_id=8), clock)
+    capture, _ = controller_for(feed, hub, clock)
+
+    async def publish_restarted_baseline(progress: CaptureProgress) -> None:
+        if progress.phase != "recording" or progress.sample_count != 0:
+            return
+        assert feed.mark_times == [CAPTURE_START]
+        restarted = packet(0, boot_id=8)
+        _, state = await hub.snapshot()
+        state["packet"] = {
+            "boot_id": restarted.boot_id,
+            "sequence": restarted.sequence,
+            "timestamp_ms": restarted.timestamp_ms,
+            "flex": list(restarted.flex),
+        }
+        await hub.publish(state)
+
+    window = await capture.capture_window(on_progress=publish_restarted_baseline)
+
+    assert len(window.samples) == REQUIRED_SAMPLES
+    assert {sample.packet.boot_id for sample in window.samples} == {8}
+
+
+@pytest.mark.anyio
+async def test_capture_emits_one_countdown_one_start_and_thirty_sample_updates() -> None:
+    clock = ManualClock()
+    feed = ScriptedFeed(envelopes(), clock)
+    capture, _ = controller_for(feed, SensorHub(dashboard_state()), clock)
+    progress = ProgressLog()
+
+    await capture.capture_window(on_progress=progress)
+
+    assert len(progress.events) == 32
+    assert progress.events[0] == CaptureProgress("countdown", 0, 30, 500)
+    assert progress.events[1] == CaptureProgress("recording", 0, 30, 3000)
+    assert progress.events[-1] == CaptureProgress("recording", 30, 30, 0)
+    assert [event.sample_count for event in progress.events[2:]] == list(range(1, 31))
+    assert [event.remaining_ms for event in progress.events] == [
+        500,
+        3000,
+        *list(range(2900, -1, -100)),
+    ]
+    with pytest.raises(FrozenInstanceError):
+        progress.events[0].remaining_ms = 0  # type: ignore[misc]
+    assert not hasattr(progress.events[0], "__dict__")
+
+
+@pytest.mark.anyio
+async def test_capture_rejects_a_disconnected_source_before_countdown() -> None:
+    clock = ManualClock()
+    feed = ScriptedFeed([], clock)
+    capture, _ = controller_for(
+        feed, SensorHub(dashboard_state(connected=False, stale=True)), clock
+    )
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "sensor_disconnected"
+    assert "connect" in str(caught.value).lower()
+    assert clock.sleep_calls == []
+
+
+@pytest.mark.anyio
+async def test_capture_rejects_a_stale_source_before_countdown() -> None:
+    clock = ManualClock()
+    feed = ScriptedFeed([], clock)
+    capture, _ = controller_for(feed, SensorHub(dashboard_state(stale=True)), clock)
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "sensor_stale"
+    assert "fresh" in str(caught.value).lower()
+
+
+@pytest.mark.anyio
+async def test_capture_rejects_a_missing_current_packet_before_countdown() -> None:
+    clock = ManualClock()
+    state = dashboard_state()
+    state["packet"] = None
+    capture, _ = controller_for(ScriptedFeed([], clock), SensorHub(state), clock)
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "sensor_missing_packet"
+    assert "packet" in str(caught.value).lower()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("boot_id", True),
+        ("boot_id", "7"),
+        ("boot_id", -1),
+        ("boot_id", UINT32_MAX + 1),
+        ("sequence", True),
+        ("sequence", "7"),
+        ("sequence", -1),
+        ("sequence", UINT32_MAX + 1),
+        ("timestamp_ms", True),
+        ("timestamp_ms", "20"),
+        ("timestamp_ms", -1),
+        ("timestamp_ms", UINT32_MAX + 1),
+        ("flex", True),
+        ("flex", "100"),
+        ("flex", -1),
+        ("flex", 4096),
+    ],
+)
+@pytest.mark.anyio
+async def test_malformed_hub_packet_fields_are_rejected_by_the_wire_contract(
+    field: str,
+    value: object,
+) -> None:
+    state = dashboard_state()
+    current = state["packet"]
+    assert isinstance(current, dict)
+    if field == "flex":
+        flex = list(current["flex"])
+        flex[0] = value
+        current["flex"] = flex
+    else:
+        current[field] = value
+    clock = ManualClock()
+    capture, _ = controller_for(ScriptedFeed([], clock), SensorHub(state), clock)
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "sensor_missing_packet"
+    assert clock.sleep_calls == []
+
+
+@pytest.mark.anyio
+async def test_capture_rechecks_readiness_after_countdown_before_marking_feed() -> None:
+    hub = SensorHub(dashboard_state())
+
+    async def disconnect() -> None:
+        await change_source(hub, connected=False, stale=True)
+
+    clock = ManualClock(sleep_hook=disconnect)
+    feed = ScriptedFeed(envelopes(), clock)
+    capture, _ = controller_for(feed, hub, clock)
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "sensor_disconnected"
+    assert feed.mark_times == []
+
+
+@pytest.mark.anyio
+async def test_capture_stops_when_source_disconnects_after_an_envelope_arrives() -> None:
+    hub = SensorHub(dashboard_state())
+
+    async def disconnect() -> None:
+        await change_source(hub, connected=False, stale=True)
+
+    clock = ManualClock()
+    feed = ScriptedFeed(envelopes(), clock, on_return={1: disconnect})
+    capture, _ = controller_for(feed, hub, clock)
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "sensor_disconnected"
+    assert not hasattr(caught.value, "samples")
+
+
+@pytest.mark.anyio
+async def test_capture_rejects_an_esp32_boot_change() -> None:
+    clock = ManualClock()
+    restarted = PacketEnvelope(1, CAPTURE_START + 0.1, packet(1, boot_id=8))
+    capture, _ = controller_for(
+        ScriptedFeed([restarted], clock), SensorHub(dashboard_state()), clock
+    )
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "esp32_restarted"
+    assert "restart" in str(caught.value).lower()
+
+
+@pytest.mark.anyio
+async def test_duplicate_packet_is_ignored_without_progress_or_deadline_reset() -> None:
+    clock = ManualClock()
+    duplicate = PacketEnvelope(1, CAPTURE_START + 0.1, packet(0))
+    first = PacketEnvelope(2, CAPTURE_START + 0.11, packet(1))
+    rest = [
+        PacketEnvelope(index + 1, CAPTURE_START + index * 0.1, packet(index))
+        for index in range(2, 31)
+    ]
+    feed = ScriptedFeed([duplicate, first, *rest], clock)
+    capture, _ = controller_for(feed, SensorHub(dashboard_state()), clock)
+    progress = ProgressLog()
+
+    window = await capture.capture_window(on_progress=progress)
+
+    assert len(window.samples) == 30
+    assert window.samples[0].packet.sequence == 1
+    assert feed.wait_calls[:2] == [
+        (0, pytest.approx(CAPTURE_START + 0.1)),
+        (1, pytest.approx(CAPTURE_START + 0.1)),
+    ]
+    assert len(progress.events) == 32
+
+
+@pytest.mark.anyio
+async def test_capture_rejects_a_backward_sequence() -> None:
+    baseline = packet(10, timestamp_ms=200)
+    backward = PacketEnvelope(1, CAPTURE_START + 0.1, packet(9, timestamp_ms=220))
+    clock = ManualClock()
+    capture, _ = controller_for(
+        ScriptedFeed([backward], clock), SensorHub(dashboard_state(baseline)), clock
+    )
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "sequence_backward"
+
+
+@pytest.mark.anyio
+async def test_capture_detects_a_backward_packet_filtered_by_the_real_feed() -> None:
+    baseline = packet(10)
+    state = dashboard_state(baseline)
+    state["transport"] = state["transport"] | {"out_of_order_packets": 5}
+    hub = SensorHub(state)
+    feed = PacketFeed()
+    await feed.publish(baseline, CLOCK_START)
+    clock = ManualClock()
+    waiter = BackwardThenForwardWaitFor(feed, hub, clock)
+    capture = CaptureController(
+        feed,
+        hub,
+        monotonic=clock,
+        sleep=clock.sleep,
+        wait_for=waiter,
+    )
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "sequence_backward"
+    assert waiter.backward_result is None
+    assert not hasattr(caught.value, "samples")
+
+
+@pytest.mark.anyio
+async def test_capture_rejects_sequence_counter_rollover() -> None:
+    baseline = packet(UINT32_MAX, timestamp_ms=100)
+    rolled = PacketEnvelope(1, CAPTURE_START + 0.1, packet(0, timestamp_ms=120))
+    clock = ManualClock()
+    capture, _ = controller_for(
+        ScriptedFeed([rolled], clock), SensorHub(dashboard_state(baseline)), clock
+    )
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "counter_rollover"
+    assert "start" in str(caught.value).lower()
+
+
+@pytest.mark.anyio
+async def test_capture_rejects_timestamp_counter_rollover() -> None:
+    baseline = packet(0, timestamp_ms=UINT32_MAX)
+    rolled = PacketEnvelope(1, CAPTURE_START + 0.1, packet(1, timestamp_ms=0))
+    clock = ManualClock()
+    capture, _ = controller_for(
+        ScriptedFeed([rolled], clock), SensorHub(dashboard_state(baseline)), clock
+    )
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "counter_rollover"
+
+
+@pytest.mark.anyio
+async def test_capture_times_out_after_twenty_nine_without_returning_partial_data() -> None:
+    clock = ManualClock()
+    capture, waiter = controller_for(
+        ScriptedFeed(envelopes()[:29], clock), SensorHub(dashboard_state()), clock
+    )
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "packet_timeout"
+    assert "again" in str(caught.value).lower()
+    assert not hasattr(caught.value, "samples")
+    assert len(waiter.timeouts) == 30
+
+
+@pytest.mark.anyio
+async def test_timeout_rechecks_source_before_choosing_the_error() -> None:
+    hub = SensorHub(dashboard_state())
+
+    async def disconnect() -> None:
+        await change_source(hub, connected=False, stale=True)
+
+    clock = ManualClock()
+    feed = ScriptedFeed([], clock, on_empty=disconnect)
+    capture, _ = controller_for(feed, hub, clock)
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "sensor_disconnected"
+
+
+@pytest.mark.anyio
+async def test_capture_maps_packet_feed_overrun_to_an_actionable_error() -> None:
+    clock = ManualClock()
+    feed = ScriptedFeed([PacketFeedOverrun("eligible packet dropped")], clock)
+    capture, _ = controller_for(feed, SensorHub(dashboard_state()), clock)
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "feed_overrun"
+    assert "again" in str(caught.value).lower()
+
+
+@pytest.mark.anyio
+async def test_capture_maps_packet_feed_close_to_an_actionable_error() -> None:
+    clock = ManualClock()
+    feed = ScriptedFeed([PacketFeedClosed("closed")], clock)
+    capture, _ = controller_for(feed, SensorHub(dashboard_state()), clock)
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "feed_closed"
+    assert "source" in str(caught.value).lower()
+
+
+@pytest.mark.anyio
+async def test_capture_propagates_cancellation_unchanged() -> None:
+    clock = ManualClock()
+    feed = ScriptedFeed([asyncio.CancelledError()], clock)
+    capture, _ = controller_for(feed, SensorHub(dashboard_state()), clock)
+
+    with pytest.raises(asyncio.CancelledError):
+        await capture.capture_window()
