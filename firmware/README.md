@@ -37,23 +37,58 @@ cp firmware/flex_reader/config.example.h firmware/flex_reader/config.h
 
 The sketch deliberately stops compilation while any pin remains `-1` or any two pins are equal. The local values remain configurable and must match the live wiring proof above.
 
-## Compile and flash
+## Verify the Arduino toolchain
 
 ```bash
-FQBN='esp32:esp32:adafruit_feather_esp32s3:USBMode=default,CDCOnBoot=cdc,UploadMode=cdc,PSRAM=enabled'
-arduino-cli compile --fqbn "$FQBN" firmware/flex_reader
-arduino-cli upload --fqbn "$FQBN" --port /dev/ttyACM0 firmware/flex_reader
+arduino-cli board list
+arduino-cli version
+arduino-cli core list
+arduino-cli lib install "Adafruit MPU6050@2.2.9"
+arduino-cli lib list | grep -E "Adafruit MPU6050|Adafruit BusIO|Adafruit Unified Sensor"
 ```
 
-On the R4, Arduino CLI 1.5.1 and Espressif core 3.3.10 are installed under the `team11` account. The stable application serial path is recorded in `.env`; `/dev/ttyACM0` is used only for the short upload operation.
+On the R4, Arduino CLI 1.5.1 and Espressif core 3.3.10 are installed under the
+`team11` account. `firmware/flex_reader/sketch.yaml` pins that core, the exact
+Feather FQBN, and the complete dependency set resolved for Adafruit MPU6050
+2.2.9.
+
+## Build profiles and live USB ports
+
+`flex_v1` is the default profile and preserves the current five-flex-sensor
+schema-v1 firmware. `flex_imu_v2` pins the libraries needed by the later
+opt-in combined firmware. Selecting the profile alone never enables the IMU:
+the ignored local `config.h` must explicitly set `ENABLE_MPU6050` to `1` after
+the standalone hardware probe succeeds. The checked example keeps it `0`.
+
+```bash
+arduino-cli compile --profile flex_v1 firmware/flex_reader
+arduino-cli compile --profile flex_imu_v2 firmware/flex_reader
+```
+
+Native USB can re-enumerate during a flash, so verify both paths immediately
+before use rather than recording `/dev/ttyACM0` in `sketch.yaml`:
+
+```bash
+arduino-cli board list
+export ESP32_UPLOAD_PORT="/dev/<verified-upload-device>"
+export ESP32_RUNTIME_PORT="/dev/<verified-runtime-device>"
+arduino-cli compile --upload \
+  --profile flex_v1 \
+  --port "$ESP32_UPLOAD_PORT" \
+  firmware/flex_reader
+```
+
+The stable application serial path remains recorded in `.env`; the upload
+device is only for the short flashing operation.
 
 ## Wiring probe
 
 `firmware/pin_probe` reads every analog-capable exposed Feather header pin at 10 Hz and emits one JSON object per line. It does not use Wi-Fi or Bluetooth and never configures a header as an output. It is a temporary diagnostic, not an application sensor transport.
 
 ```bash
+FQBN='esp32:esp32:adafruit_feather_esp32s3:USBMode=default,CDCOnBoot=cdc,UploadMode=cdc,PSRAM=enabled'
 arduino-cli compile --fqbn "$FQBN" firmware/pin_probe
-arduino-cli upload --fqbn "$FQBN" --port /dev/ttyACM0 firmware/pin_probe
+arduino-cli upload --fqbn "$FQBN" --port "$ESP32_UPLOAD_PORT" firmware/pin_probe
 ```
 
 ## Runtime contract
@@ -63,6 +98,7 @@ arduino-cli upload --fqbn "$FQBN" --port /dev/ttyACM0 firmware/pin_probe
 - Raw 12-bit ADC values in fixed thumb, index, middle, ring, pinky order.
 - One random unsigned 32-bit `boot_id` per startup.
 - Unsigned 32-bit `sequence` and `timestamp_ms` values that wrap naturally.
-- No IMU, Wi-Fi server, inference, demo packets, or non-JSON status text on the data stream.
+- The default `flex_v1` build has no IMU, Wi-Fi server, inference, demo
+  packets, or non-JSON status text on the data stream.
 
 The parser and representative line live in `tests/test_protocol.py`; the static firmware guards live in `tests/test_firmware_contract.py`.
