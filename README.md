@@ -10,11 +10,11 @@ The ESP32 samples five flex-sensor voltage dividers and emits versioned newline-
 
 ## Current status
 
-The software is being built and tested locally on the Mac. The original R4 microSD reported an EXT4 metadata error, so the R4 was shut down cleanly. Deployment will resume only after a new card is imaged, Raspberry Pi Connect and SSH are restored, and storage health checks pass.
+The R4 has been reimaged with 64-bit Debian 12 and is reachable through Raspberry Pi Connect and key-based SSH. Commit `3b019cb` is deployed at `/home/team11/asl-glove`; its clean Python 3.11 virtual environment passed all 293 application tests on the R4, and `/`, `/train`, `/predict`, and `/api/status` passed an explicit-demo loopback smoke test.
 
-ESP32 ADC pins are intentionally blank until the exact board and wiring are physically verified. Simulation is available only through an explicit development flag and never silently replaces the real serial source.
+The connected controller is hardware-identified as an Adafruit Feather ESP32-S3 2MB PSRAM at the stable path `/dev/serial/by-id/usb-Adafruit_Feather_ESP32-S3_70:04:1d:ce:00:1c-if00`. The R4 has checksum-verified Arduino CLI 1.5.1 and Espressif core 3.3.10 installed, and the production sketch compiles for the exact `esp32:esp32:adafruit_feather_esp32s3` target.
 
-The ESP32 sketch is scaffolded under `firmware/flex_reader`. Arduino IDE and its bundled CLI are present on the Mac, but the Espressif core is not installed and the exact ESP32 board target and ADC1 pins remain hardware checkpoints, so the firmware has not been compiled or flashed yet.
+A temporary read-only `firmware/pin_probe` sketch is currently flashed and emitting valid JSON for the board's exposed analog-capable pins. The remaining hardware checkpoint is to flex each finger, identify the five responsive pins and their order, save those values in ignored `firmware/flex_reader/config.h`, and flash the production five-channel packet firmware. The R4 `.env` already defaults to real serial input; demo data still requires an explicit flag and never replaces a serial failure.
 
 ## Local setup
 
@@ -33,9 +33,34 @@ cp .env.example .env
 
 Do not fill in `FLEX_PIN_*` until the ESP32 variant and physical connections are checked. The real runtime source remains `serial`; demo mode must be selected explicitly.
 
+## R4 deployment
+
+The current R4 layout is:
+
+```text
+/home/team11/asl-glove                    deployed source and virtual environment
+/home/team11/asl-glove-runtime/recordings immutable raw recordings
+/home/team11/asl-glove-runtime/models     generated model artifacts
+```
+
+Run the configured real serial path on the R4:
+
+```bash
+cd /home/team11/asl-glove
+.venv/bin/python scripts/run_dashboard.py
+```
+
+From the Mac, keep the server loopback-only and open a tunnel:
+
+```bash
+ssh -L 8000:127.0.0.1:8000 team11@R4_IP_ADDRESS
+```
+
+Then open <http://127.0.0.1:8000/train> or <http://127.0.0.1:8000/predict>.
+
 ## Run the dashboard on the Mac
 
-To inspect the interface with clearly labeled generated data while the R4 is being reimaged:
+To inspect the interface with clearly labeled generated data during UI development:
 
 ```bash
 .venv/bin/python scripts/run_dashboard.py --demo

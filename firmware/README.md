@@ -8,33 +8,53 @@ five flex sensors -> ESP32 -> USB serial -> R4
 
 It only samples raw flex-sensor ADC values and emits the version-1 newline JSON contract. Calibration, recording, classification, confirmation, APIs, and the dashboard stay on the R4.
 
-## Board and pin checkpoint
+## Verified board and remaining pin checkpoint
 
-The exact ESP32 variant has not been physically identified, so the repository intentionally has no compilable pin defaults and no guessed board target.
+The live USB device has been identified by both Linux and Arduino CLI as:
 
-1. Read the exact model/module text printed on the ESP32.
-2. Confirm the exact board target in Arduino IDE or with `arduino-cli board list`.
-3. For native-USB variants such as S2/S3/C3-class boards, verify the board's USB mode and **USB CDC On Boot** setting so `Serial` appears as a data port on the Mac/R4; do not assume another ESP32 variant's setting.
-4. Verify five unique ADC1-capable GPIOs against that board's official pinout.
-5. Verify the flex voltage-divider output cannot exceed that board's ADC input limit. Measure the sensors and divider components; do not copy a resistor value from another glove.
-6. Copy `config.example.h` to ignored `config.h` and replace all five `-1` sentinels.
+```text
+Adafruit Feather ESP32-S3 2MB PSRAM
+esp32:esp32:adafruit_feather_esp32s3
+USB VID:PID 239A:811B
+```
+
+The verified compile options retain the board's TinyUSB serial defaults:
+
+```text
+USBMode=default,CDCOnBoot=cdc,UploadMode=cdc,PSRAM=enabled
+```
+
+The five physical signal pins and finger order still must be measured rather than guessed:
+
+1. Flash `firmware/pin_probe` and inspect its JSON values.
+2. Flex one finger at a time and identify the responsive board label.
+3. Verify every selected signal remains between 0 and 3.3 V.
+4. Copy `config.example.h` to ignored `config.h` and replace all five `-1` sentinels with the verified GPIO numbers in thumb-to-pinky order.
 
 ```bash
 cp firmware/flex_reader/config.example.h firmware/flex_reader/config.h
 ```
 
-The sketch deliberately stops compilation while any pin remains `-1` or any two pins are equal. Exact ADC1 capability still requires the board-specific verification above.
+The sketch deliberately stops compilation while any pin remains `-1` or any two pins are equal. The local values remain configurable and must match the live wiring proof above.
 
-## Compile and flash later
-
-Do not substitute a generic board identifier. Once the connected board reports its exact FQBN:
+## Compile and flash
 
 ```bash
-arduino-cli compile --fqbn YOUR_EXACT_FQBN firmware/flex_reader
-arduino-cli upload --fqbn YOUR_EXACT_FQBN --port YOUR_ESP32_PORT firmware/flex_reader
+FQBN='esp32:esp32:adafruit_feather_esp32s3:USBMode=default,CDCOnBoot=cdc,UploadMode=cdc,PSRAM=enabled'
+arduino-cli compile --fqbn "$FQBN" firmware/flex_reader
+arduino-cli upload --fqbn "$FQBN" --port /dev/ttyACM0 firmware/flex_reader
 ```
 
-The upload port is the ESP32 attached to the Mac during firmware work, or to the R4 for the final real path. A data-capable USB cable is required.
+On the R4, Arduino CLI 1.5.1 and Espressif core 3.3.10 are installed under the `team11` account. The stable application serial path is recorded in `.env`; `/dev/ttyACM0` is used only for the short upload operation.
+
+## Wiring probe
+
+`firmware/pin_probe` reads every analog-capable exposed Feather header pin at 10 Hz and emits one JSON object per line. It does not use Wi-Fi or Bluetooth and never configures a header as an output. It is a temporary diagnostic, not an application sensor transport.
+
+```bash
+arduino-cli compile --fqbn "$FQBN" firmware/pin_probe
+arduino-cli upload --fqbn "$FQBN" --port /dev/ttyACM0 firmware/pin_probe
+```
 
 ## Runtime contract
 

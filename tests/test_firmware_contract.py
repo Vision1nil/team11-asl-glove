@@ -3,6 +3,7 @@ from pathlib import Path
 FIRMWARE_ROOT = Path(__file__).parents[1] / "firmware"
 SKETCH = FIRMWARE_ROOT / "flex_reader" / "flex_reader.ino"
 CONFIG_EXAMPLE = FIRMWARE_ROOT / "flex_reader" / "config.example.h"
+PIN_PROBE = FIRMWARE_ROOT / "pin_probe" / "pin_probe.ino"
 GITIGNORE = Path(__file__).parents[1] / ".gitignore"
 
 
@@ -74,3 +75,33 @@ def test_firmware_is_non_blocking_and_has_fixed_channel_order() -> None:
         "FLEX_PIN_THUMB, FLEX_PIN_INDEX, FLEX_PIN_MIDDLE, FLEX_PIN_RING, FLEX_PIN_PINKY" in sketch
     )
     assert "static_cast<int32_t>(now - next_sample_ms)" in sketch
+
+
+def test_pin_probe_reads_every_exposed_analog_header_without_networking() -> None:
+    sketch = read(PIN_PROBE)
+
+    assert "PROBE_PERIOD_MS = 100" in sketch
+    assert "Serial.begin(115200)" in sketch
+    assert "analogReadResolution(12)" in sketch
+    assert "delay(" not in sketch
+    assert "WiFi" not in sketch
+    assert "Bluetooth" not in sketch
+    assert "OUTPUT" not in sketch
+    assert_in_order(
+        sketch,
+        (
+            '\\"A0\\"',
+            '\\"A1\\"',
+            '\\"A2\\"',
+            '\\"A3\\"',
+            '\\"A4\\"',
+            '\\"A5\\"',
+            '\\"D5\\"',
+            '\\"D6\\"',
+            '\\"D9\\"',
+            '\\"D10\\"',
+            '\\"D11\\"',
+            '\\"D12\\"',
+            '\\"D13\\"',
+        ),
+    )
