@@ -1288,6 +1288,26 @@ progress::-moz-progress-bar {
 }
 
 @media (max-width: 480px) {
+  .workflow-nav {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .workflow-nav a {
+    width: 100%;
+    min-height: 3rem;
+    border-right: 1px solid var(--rule-strong);
+    border-bottom: 1px solid var(--rule-strong);
+  }
+
+  .workflow-nav a:nth-child(2n) {
+    border-right: 0;
+  }
+
+  .workflow-nav a:nth-child(n + 3) {
+    border-bottom: 0;
+  }
+
   .finger-grid {
     grid-template-columns: 1fr 1fr;
   }

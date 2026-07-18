@@ -1,5 +1,10 @@
 "use strict";
 
+const REQUEST_TIMEOUT_MS = 8000;
+const WS_CONFIRM_TIMEOUT_MS = 4000;
+const RECONNECT_INITIAL_MS = 400;
+const RECONNECT_MAX_MS = 5000;
+
 const elements = {
   control: document.querySelector("#caption-listening-control"),
   status: document.querySelector("#caption-status"),
@@ -23,22 +28,19 @@ const CAPTION_STATUSES = new Set([
   "error",
 ]);
 
-let latestCaptions = {
-  available: false,
-  enabled: false,
-  status: "not_listening",
-  message: "Not listening",
-  partial: "",
-  finalized: [],
-  lastError: null,
-  displayError: null,
-};
+let latestCaptions = normalizeCaptions({});
+let renderedCaptions = null;
+let renderedFinalized = [];
 let socket = null;
 let socketConnected = false;
 let hasServerState = false;
+let linkLost = false;
 let reconnectTimer = null;
-let reconnectDelay = 400;
+let reconnectDelay = RECONNECT_INITIAL_MS;
 let requestInFlight = false;
+let requestController = null;
+let requestTimeoutTimer = null;
+let confirmationTimer = null;
 let pendingDesiredState = null;
 let requestError = "";
 let shuttingDown = false;
@@ -68,15 +70,43 @@ function normalizeCaptions(value) {
   };
 }
 
+function arraysEqual(first, second) {
+  return first.length === second.length
+    && first.every((value, index) => value === second[index]);
+}
+
+function captionStatesEqual(first, second) {
+  return first !== null
+    && first.available === second.available
+    && first.enabled === second.enabled
+    && first.status === second.status
+    && first.message === second.message
+    && first.partial === second.partial
+    && arraysEqual(first.finalized, second.finalized)
+    && first.lastError === second.lastError
+    && first.displayError === second.displayError;
+}
+
+function setTextIfChanged(element, value) {
+  const text = value === null || value === undefined ? "" : String(value);
+  if (element.textContent !== text) element.textContent = text;
+}
+
+function setAttributeIfChanged(element, name, value) {
+  const text = String(value);
+  if (element.getAttribute(name) !== text) element.setAttribute(name, text);
+}
+
 function setError(element, message) {
-  element.textContent = message || "";
-  element.hidden = !message;
+  setTextIfChanged(element, message || "");
+  const hidden = !message;
+  if (element.hidden !== hidden) element.hidden = hidden;
 }
 
 function setLinkState(state, status, detail) {
-  elements.linkMarker.dataset.state = state;
-  elements.linkStatus.textContent = status;
-  elements.linkDetail.textContent = detail;
+  if (elements.linkMarker.dataset.state !== state) elements.linkMarker.dataset.state = state;
+  setTextIfChanged(elements.linkStatus, status);
+  setTextIfChanged(elements.linkDetail, detail);
 }
 
 function statusLabel(status) {
@@ -90,89 +120,175 @@ function statusLabel(status) {
   return labels[status] || "NOT LISTENING";
 }
 
-function renderTranscript(captions) {
+function clearFinalized() {
+  if (renderedFinalized.length === 0 && elements.finalized.children.length === 0) return;
   elements.finalized.replaceChildren();
+  renderedFinalized = [];
+}
+
+function syncFinalized(finalized) {
+  if (arraysEqual(renderedFinalized, finalized)) return;
+
+  let sharedPrefix = 0;
+  while (
+    sharedPrefix < renderedFinalized.length
+    && sharedPrefix < finalized.length
+    && renderedFinalized[sharedPrefix] === finalized[sharedPrefix]
+  ) {
+    sharedPrefix += 1;
+  }
+  while (elements.finalized.children.length > sharedPrefix) {
+    elements.finalized.removeChild(elements.finalized.lastElementChild);
+  }
+  for (let index = sharedPrefix; index < finalized.length; index += 1) {
+    const line = document.createElement("p");
+    line.className = "caption-line";
+    line.textContent = finalized[index];
+    elements.finalized.append(line);
+  }
+  renderedFinalized = [...finalized];
+}
+
+function showMirrorMessage(message) {
+  setTextIfChanged(elements.offMessage, message);
+  if (elements.offMessage.hidden) elements.offMessage.hidden = false;
+}
+
+function hideMirrorMessage() {
+  if (!elements.offMessage.hidden) elements.offMessage.hidden = true;
+}
+
+function clearTranscript(message) {
+  clearFinalized();
+  setTextIfChanged(elements.partial, "");
+  showMirrorMessage(message);
+}
+
+function renderTranscript(captions) {
   if (captions.status === "not_listening") {
-    elements.partial.textContent = "";
-    elements.offMessage.textContent = "NOT LISTENING";
-    elements.offMessage.hidden = false;
+    clearTranscript("NOT LISTENING");
+    return;
+  }
+  if (captions.status === "starting") {
+    clearTranscript("STARTING...");
+    return;
+  }
+  if (captions.status === "stopping") {
+    clearTranscript("STOPPING...");
+    return;
+  }
+  if (captions.status === "error") {
+    clearTranscript("ERROR");
     return;
   }
 
-  captions.finalized.forEach((text) => {
-    const line = document.createElement("p");
-    line.className = "caption-line";
-    line.textContent = text;
-    elements.finalized.append(line);
-  });
-  elements.partial.textContent = captions.partial;
+  syncFinalized(captions.finalized);
+  setTextIfChanged(elements.partial, captions.partial);
   const hasTranscript = captions.finalized.length > 0 || Boolean(captions.partial);
-  elements.offMessage.textContent = hasTranscript ? "" : "WAITING FOR SPEECH";
-  elements.offMessage.hidden = hasTranscript;
+  if (hasTranscript) {
+    hideMirrorMessage();
+  } else {
+    showMirrorMessage("WAITING FOR SPEECH");
+  }
 }
 
 function renderErrors(captions) {
-  setError(elements.apiError, requestError || captions.lastError);
+  const stateError = captions.lastError
+    || (captions.status === "error" ? captions.message : "");
+  setError(elements.apiError, requestError || stateError);
   setError(
     elements.displayError,
     captions.displayError ? `LCD: ${captions.displayError}` : "",
   );
-  elements.noError.hidden = Boolean(
-    requestError || captions.lastError || captions.displayError,
-  );
+  const hideNoError = Boolean(requestError || stateError || captions.displayError);
+  if (elements.noError.hidden !== hideNoError) elements.noError.hidden = hideNoError;
+}
+
+function setControlDisabled(disabled) {
+  if (elements.control.disabled !== disabled) elements.control.disabled = disabled;
 }
 
 function renderControl() {
+  if (linkLost) {
+    setTextIfChanged(elements.status, "R4 LINK LOST");
+    setTextIfChanged(elements.control, "Waiting for R4");
+    setAttributeIfChanged(elements.control, "aria-pressed", "false");
+    setControlDisabled(true);
+    setTextIfChanged(
+      elements.availability,
+      "Dashboard link lost. Controls will return when the R4 reconnects.",
+    );
+    return;
+  }
+
   const status = latestCaptions.status;
   const transient = status === "starting" || status === "stopping";
   const canRequestOn = latestCaptions.available || latestCaptions.enabled;
   const awaitingServerState = pendingDesiredState !== null;
 
-  elements.status.textContent = statusLabel(status);
-  elements.control.setAttribute("aria-pressed", String(latestCaptions.enabled));
+  setTextIfChanged(elements.status, statusLabel(status));
+  setAttributeIfChanged(elements.control, "aria-pressed", latestCaptions.enabled);
   if (status === "starting") {
-    elements.control.textContent = "Starting microphone";
+    setTextIfChanged(elements.control, "Starting microphone");
   } else if (status === "stopping") {
-    elements.control.textContent = "Stopping microphone";
+    setTextIfChanged(elements.control, "Stopping microphone");
   } else {
-    elements.control.textContent = latestCaptions.enabled
-      ? "Stop listening"
-      : "Start listening";
+    setTextIfChanged(
+      elements.control,
+      latestCaptions.enabled ? "Stop listening" : "Start listening",
+    );
   }
-  elements.control.disabled = Boolean(
+  setControlDisabled(Boolean(
     requestInFlight
       || awaitingServerState
       || !socketConnected
       || !hasServerState
       || transient
       || !canRequestOn,
-  );
+  ));
 
-  if (!hasServerState) {
-    elements.availability.textContent = "Waiting for caption service state from the R4.";
-  } else if (!socketConnected) {
-    elements.availability.textContent =
-      "Dashboard link lost. Controls will return when the R4 reconnects.";
+  if (!socketConnected || !hasServerState) {
+    setTextIfChanged(
+      elements.availability,
+      "Waiting for caption service state from the R4.",
+    );
   } else if (!latestCaptions.available) {
-    elements.availability.textContent = "Caption listening is unavailable on this R4.";
+    setTextIfChanged(
+      elements.availability,
+      "Caption listening is unavailable on this R4.",
+    );
   } else if (awaitingServerState) {
-    elements.availability.textContent = "Waiting for the R4 to confirm the requested state.";
+    setTextIfChanged(
+      elements.availability,
+      "Waiting for the R4 to confirm the requested state.",
+    );
   } else {
-    elements.availability.textContent =
-      "The R4 microphone feeds the same words to this page and the LCD.";
+    setTextIfChanged(
+      elements.availability,
+      "The R4 microphone feeds the same words to this page and the LCD.",
+    );
   }
 }
 
+function clearConfirmationTimer() {
+  if (confirmationTimer === null) return;
+  window.clearTimeout(confirmationTimer);
+  confirmationTimer = null;
+}
+
 function renderCaptionState(captions) {
-  latestCaptions = normalizeCaptions(captions);
-  if (
-    pendingDesiredState !== null
-    && latestCaptions.enabled === pendingDesiredState
-  ) {
+  const normalized = normalizeCaptions(captions);
+  latestCaptions = normalized;
+
+  if (pendingDesiredState !== null && normalized.enabled === pendingDesiredState) {
     pendingDesiredState = null;
+    clearConfirmationTimer();
   }
-  renderTranscript(latestCaptions);
-  renderErrors(latestCaptions);
+  if (captionStatesEqual(renderedCaptions, normalized)) return;
+
+  renderedCaptions = normalized;
+  renderTranscript(normalized);
+  renderErrors(normalized);
   renderControl();
 }
 
@@ -187,12 +303,77 @@ function responseErrorMessage(payload, status) {
   return `The R4 caption service returned HTTP ${status}.`;
 }
 
+function clearRequestTimeout() {
+  if (requestTimeoutTimer === null) return;
+  window.clearTimeout(requestTimeoutTimer);
+  requestTimeoutTimer = null;
+}
+
+function renderDisconnectedMirror() {
+  renderedCaptions = null;
+  clearTranscript("R4 LINK LOST");
+}
+
+function markSocketDisconnected() {
+  socketConnected = false;
+  hasServerState = false;
+  linkLost = true;
+  pendingDesiredState = null;
+  clearConfirmationTimer();
+  renderDisconnectedMirror();
+  setLinkState("offline", "R4 dashboard link lost", "WEBSOCKET / RECONNECTING");
+  renderErrors(latestCaptions);
+  renderControl();
+}
+
+function scheduleReconnect() {
+  if (shuttingDown || reconnectTimer !== null) return;
+  reconnectTimer = window.setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, reconnectDelay);
+  reconnectDelay = Math.min(Math.round(reconnectDelay * 1.8), RECONNECT_MAX_MS);
+}
+
+function forceSocketReconnect(message) {
+  requestError = message;
+  pendingDesiredState = null;
+  clearConfirmationTimer();
+
+  const activeSocket = socket;
+  socket = null;
+  markSocketDisconnected();
+  if (activeSocket !== null) activeSocket.close();
+  scheduleReconnect();
+}
+
+function startConfirmationTimer() {
+  clearConfirmationTimer();
+  confirmationTimer = window.setTimeout(() => {
+    confirmationTimer = null;
+    if (shuttingDown || pendingDesiredState === null) return;
+    forceSocketReconnect(
+      "The R4 did not confirm the caption state. Reconnecting for a fresh status.",
+    );
+  }, WS_CONFIRM_TIMEOUT_MS);
+}
+
 async function requestListening(enabled) {
+  if (requestInFlight) return;
   requestInFlight = true;
   pendingDesiredState = enabled;
   requestError = "";
   renderErrors(latestCaptions);
   renderControl();
+
+  const controller = new AbortController();
+  requestController = controller;
+  let requestTimedOut = false;
+  let receivedResponse = false;
+  requestTimeoutTimer = window.setTimeout(() => {
+    requestTimedOut = true;
+    controller.abort();
+  }, REQUEST_TIMEOUT_MS);
 
   try {
     const response = await fetch("/api/captions/listening", {
@@ -202,7 +383,9 @@ async function requestListening(enabled) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ enabled }),
+      signal: controller.signal,
     });
+    receivedResponse = true;
     if (!response.ok) {
       let payload = {};
       try {
@@ -212,25 +395,31 @@ async function requestListening(enabled) {
       }
       throw new Error(responseErrorMessage(payload, response.status));
     }
+    if (pendingDesiredState !== null) startConfirmationTimer();
   } catch (error) {
     pendingDesiredState = null;
-    requestError = error instanceof Error
-      ? error.message
-      : "Unable to reach the R4 caption service.";
-    renderErrors(latestCaptions);
+    clearConfirmationTimer();
+    if (shuttingDown) return;
+    if (requestTimedOut) {
+      forceSocketReconnect(
+        "The caption request timed out. Reconnecting for a fresh R4 status.",
+      );
+    } else if (!receivedResponse) {
+      forceSocketReconnect(
+        "The caption request lost its connection. Reconnecting for a fresh R4 status.",
+      );
+    } else {
+      requestError = error instanceof Error
+        ? error.message
+        : "Unable to reach the R4 caption service.";
+      renderErrors(latestCaptions);
+    }
   } finally {
+    clearRequestTimeout();
+    if (requestController === controller) requestController = null;
     requestInFlight = false;
     renderControl();
   }
-}
-
-function scheduleReconnect() {
-  if (shuttingDown || reconnectTimer !== null) return;
-  reconnectTimer = window.setTimeout(() => {
-    reconnectTimer = null;
-    connect();
-  }, reconnectDelay);
-  reconnectDelay = Math.min(Math.round(reconnectDelay * 1.8), 5000);
 }
 
 function connect() {
@@ -240,6 +429,8 @@ function connect() {
   ) {
     return;
   }
+  pendingDesiredState = null;
+  clearConfirmationTimer();
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   const activeSocket = new WebSocket(`${protocol}//${window.location.host}/ws`);
   socket = activeSocket;
@@ -249,7 +440,7 @@ function connect() {
   activeSocket.addEventListener("open", () => {
     if (socket !== activeSocket) return;
     socketConnected = true;
-    reconnectDelay = 400;
+    reconnectDelay = RECONNECT_INITIAL_MS;
     setLinkState("live", "R4 dashboard linked", "WEBSOCKET / WAITING FOR STATE");
     renderControl();
   });
@@ -257,7 +448,11 @@ function connect() {
     if (socket !== activeSocket) return;
     try {
       const state = objectValue(JSON.parse(event.data));
+      const restoredAfterLoss = linkLost;
       hasServerState = true;
+      socketConnected = true;
+      linkLost = false;
+      if (restoredAfterLoss) requestError = "";
       setLinkState("live", "R4 dashboard linked", "WEBSOCKET / LIVE");
       renderCaptionState(state.captions);
     } catch (_error) {
@@ -267,11 +462,11 @@ function connect() {
   activeSocket.addEventListener("close", () => {
     if (socket !== activeSocket) return;
     socket = null;
-    socketConnected = false;
-    hasServerState = false;
-    pendingDesiredState = null;
-    setLinkState("offline", "R4 dashboard link lost", "WEBSOCKET / RECONNECTING");
-    renderControl();
+    if (requestController !== null) {
+      clearRequestTimeout();
+      requestController.abort();
+    }
+    markSocketDisconnected();
     scheduleReconnect();
   });
   activeSocket.addEventListener("error", () => activeSocket.close());
@@ -286,7 +481,13 @@ elements.control.addEventListener("click", () => {
 window.addEventListener("beforeunload", () => {
   shuttingDown = true;
   if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-  if (socket !== null) socket.close();
+  clearRequestTimeout();
+  clearConfirmationTimer();
+  pendingDesiredState = null;
+  if (requestController !== null) requestController.abort();
+  const activeSocket = socket;
+  socket = null;
+  if (activeSocket !== null) activeSocket.close();
 });
 
 connect();

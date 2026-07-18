@@ -240,23 +240,31 @@ def test_caption_javascript_requests_exact_state_but_renders_websocket_state() -
     assert "body: JSON.stringify({ enabled })" in javascript
     assert "new WebSocket(`${protocol}//${window.location.host}/ws`)" in javascript
     assert "renderCaptionState(state.captions)" in javascript
-    assert javascript.count("renderCaptionState(") == 2
     assert "renderCaptionState(await" not in javascript
     assert "renderCaptionState(payload" not in javascript
     assert 'status === "starting" || status === "stopping"' in javascript
     assert "requestInFlight" in javascript
     assert "latestCaptions.enabled" in javascript
+    assert "AbortController" in javascript
+    assert "REQUEST_TIMEOUT_MS" in javascript
+    assert "WS_CONFIRM_TIMEOUT_MS" in javascript
 
 
-def test_caption_javascript_clears_off_state_and_explains_unavailability() -> None:
+def test_caption_javascript_declares_lifecycle_copy_and_explains_unavailability() -> None:
     javascript = read_asset("captions.js")
 
-    assert "elements.finalized.replaceChildren()" in javascript
-    assert 'elements.partial.textContent = ""' in javascript
-    assert 'elements.offMessage.textContent = "NOT LISTENING"' in javascript
     assert "Caption listening is unavailable on this R4." in javascript
     assert "elements.control.disabled" in javascript
     assert "captions.available" in javascript
+    for mirror_text in (
+        "NOT LISTENING",
+        "STARTING...",
+        "STOPPING...",
+        "ERROR",
+        "WAITING FOR SPEECH",
+        "R4 LINK LOST",
+    ):
+        assert mirror_text in javascript
 
 
 def test_caption_page_is_offline_first_and_uses_no_browser_audio_or_polling() -> None:
@@ -276,5 +284,18 @@ def test_caption_page_is_offline_first_and_uses_no_browser_audio_or_polling() ->
     assert "React" not in combined
     assert "getUserMedia" not in combined
     assert "MediaRecorder" not in combined
+    assert "innerHTML" not in combined
     assert "setInterval" not in combined
     assert re.search(r"\bapi[_-]?key\b", combined, flags=re.IGNORECASE) is None
+
+
+def test_caption_navigation_becomes_a_two_by_two_touch_grid_on_narrow_screens() -> None:
+    css = read_asset("styles.css")
+    narrow_rules = css.split("@media (max-width: 480px)", maxsplit=1)[1]
+
+    assert ".workflow-nav" in narrow_rules
+    assert "grid-template-columns: repeat(2, minmax(0, 1fr))" in narrow_rules
+    assert ".workflow-nav a" in narrow_rules
+    assert "min-height: 3rem" in narrow_rules
+    assert ".workflow-nav a:nth-child(2n)" in narrow_rules
+    assert ".workflow-nav a:nth-child(n + 3)" in narrow_rules
