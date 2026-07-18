@@ -90,10 +90,26 @@ An explicit `--host 0.0.0.0` bind is reserved for a trusted local network and is
 - `SENSOR_SOURCE=demo` is deterministic development data and must be selected explicitly.
 - On the R4, prefer the stable `/dev/serial/by-id/...` device path once the ESP32 is attached.
 
+## Optional speech captions
+
+Speech captions are an optional follow-on and remain outside Friday's primary
+scope. They do not replace or simulate the real flex-sensor path. When
+explicitly enabled, the R4 captures its USB microphone, sends short-lived audio
+to OpenAI for transcription, and mirrors the in-memory text to the local
+`/captions` dashboard and the directly connected LCD. Listening is off by
+default; stopping clears the text and displays `NOT LISTENING`.
+
+The API key stays in the R4's ignored `.env` file and may be left blank while
+the hardware is checked. See the
+[R4 speech-caption setup and verification guide](docs/r4-speech-captions.md)
+for isolated deployment, Bookworm GPIO setup, wiring, diagnostics, launch,
+rollback, and the real-hardware acceptance checklist.
+
 ## Project records
 
 - [Design](docs/plans/2026-07-15-esp32-r4-dashboard-design.md)
 - [Implementation plan](docs/plans/2026-07-15-esp32-r4-dashboard-implementation.md)
+- [Optional R4 speech captions](docs/r4-speech-captions.md)
 - [Task board](docs/TASKS.md)
 - [ESP32 firmware setup](firmware/README.md)
 

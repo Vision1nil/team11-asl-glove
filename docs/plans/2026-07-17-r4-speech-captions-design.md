@@ -104,7 +104,7 @@ arecord --quiet
         --format S16_LE
         --channels 1
         --rate 24000
-        --type raw
+        --file-type raw
         --period-size 480
 ```
 
