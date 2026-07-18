@@ -532,6 +532,76 @@ async def test_concurrent_stops_are_idempotent_and_clear_every_visible_field() -
 
 
 @pytest.mark.anyio
+async def test_explicit_stop_shares_one_cleanup_deadline_across_owned_tasks() -> None:
+    cleanup_timeout_s = 0.08
+    scheduler_tolerance_s = 0.04
+    stop_gate = asyncio.Event()
+    stop_cancelled = asyncio.Event()
+    receive_gate = asyncio.Event()
+    receive_entered = asyncio.Event()
+    receive_cancelled = asyncio.Event()
+
+    class CancellationResistantSession(FakeCaptionSession):
+        async def receive(self) -> TranscriptionEvent:
+            receive_entered.set()
+            try:
+                await receive_gate.wait()
+            except asyncio.CancelledError:
+                receive_cancelled.set()
+                await receive_gate.wait()
+                raise
+            raise RuntimeError("test lifecycle released")
+
+        async def stop(self) -> None:
+            self.stop_calls += 1
+            self.stopped.set()
+            try:
+                await stop_gate.wait()
+            except asyncio.CancelledError:
+                stop_cancelled.set()
+                await stop_gate.wait()
+
+    session = CancellationResistantSession()
+    controller = CaptionController(
+        hub=SensorHub(),
+        session_factory=lambda: session,
+        cleanup_timeout_s=cleanup_timeout_s,
+    )
+    await controller.startup()
+    await controller.set_listening(True)
+    await asyncio.wait_for(receive_entered.wait(), timeout=0.5)
+    run = controller._active
+    assert run is not None
+    started_at = asyncio.get_running_loop().time()
+
+    try:
+        stopped = await asyncio.wait_for(
+            controller.set_listening(False),
+            timeout=0.5,
+        )
+        cleanup_elapsed = asyncio.get_running_loop().time() - started_at
+        await asyncio.wait_for(stop_cancelled.wait(), timeout=0.2)
+        await asyncio.wait_for(receive_cancelled.wait(), timeout=0.2)
+
+        assert stopped.status == "not_listening"
+        assert session.stop_calls == 1
+        assert cleanup_elapsed <= cleanup_timeout_s + scheduler_tolerance_s
+    finally:
+        stop_gate.set()
+        receive_gate.set()
+        owned_tasks = [
+            task
+            for task in (run.stop_task, run.lifecycle_task, run.shutdown_task)
+            if task is not None
+        ]
+        await asyncio.wait_for(
+            asyncio.gather(*owned_tasks, return_exceptions=True),
+            timeout=0.5,
+        )
+        await controller.shutdown()
+
+
+@pytest.mark.anyio
 async def test_controller_applies_item_events_in_registration_order() -> None:
     hub = SensorHub()
     session = FakeCaptionSession()

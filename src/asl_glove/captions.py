@@ -674,13 +674,16 @@ class CaptionController:
         run: _CaptionRun,
         stopping: CaptionSnapshot,
     ) -> CaptionSnapshot:
+        # Explicit OFF owns one cleanup window; lifecycle reaping receives only
+        # the time left after the shared session-stop task.
+        cleanup_deadline = asyncio.get_running_loop().time() + self._cleanup_timeout_s
         await self._publish(stopping)
-        await self._stop_run_once(run)
+        await self._stop_run_once(run, deadline=cleanup_deadline)
         lifecycle = run.lifecycle_task
         if lifecycle is not None and lifecycle is not asyncio.current_task():
             if not lifecycle.done():
                 lifecycle.cancel()
-            await self._wait_task_bounded(lifecycle)
+            await self._wait_task_bounded(lifecycle, deadline=cleanup_deadline)
 
         async with self._lock:
             if self._active is run:
@@ -691,7 +694,12 @@ class CaptionController:
         await self._publish(stopped)
         return stopped
 
-    async def _stop_run_once(self, run: _CaptionRun) -> None:
+    async def _stop_run_once(
+        self,
+        run: _CaptionRun,
+        *,
+        deadline: float | None = None,
+    ) -> None:
         async with self._lock:
             if run.stop_task is None:
                 run.stop_task = asyncio.create_task(
@@ -699,12 +707,21 @@ class CaptionController:
                     name=f"caption-session-cleanup-{run.generation}",
                 )
             stop_task = run.stop_task
-        await self._wait_task_bounded(stop_task)
+        await self._wait_task_bounded(stop_task, deadline=deadline)
 
-    async def _wait_task_bounded(self, task: asyncio.Task[object]) -> None:
+    async def _wait_task_bounded(
+        self,
+        task: asyncio.Task[object],
+        *,
+        deadline: float | None = None,
+    ) -> None:
         if task is asyncio.current_task():
             return
-        done, _ = await asyncio.wait((task,), timeout=self._cleanup_timeout_s)
+        loop = asyncio.get_running_loop()
+        if deadline is None:
+            deadline = loop.time() + self._cleanup_timeout_s
+        remaining = max(0.0, deadline - loop.time())
+        done, _ = await asyncio.wait((task,), timeout=remaining)
         if task not in done:
             task.cancel()
             task.add_done_callback(_consume_task_result)
