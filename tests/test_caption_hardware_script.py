@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from types import ModuleType
 
@@ -52,6 +53,7 @@ def gpio_preflight_result(
     classic_version: str | None,
     compatibility_version: str | None,
     module_origin: str | None,
+    blinka_requirements: tuple[str, ...] | None = ("Adafruit-PlatformDetect>=3.70.1",),
 ) -> object:
     versions = {
         "RPi.GPIO": classic_version,
@@ -73,8 +75,38 @@ def gpio_preflight_result(
         path_exists=lambda _path: True,
         distribution_lookup=versions.get,
         module_origin_lookup=lambda _name: module_origin,
+        requirements_lookup=lambda _name: blinka_requirements,
     )
     return next(result for result in results if result.name == "GPIO compatibility")
+
+
+def blinka_preflight_result(
+    module: ModuleType,
+    requirements: tuple[str, ...] | None,
+) -> object:
+    versions = {
+        "RPi.GPIO": None,
+        "rpi-lgpio": "0.6",
+    }
+
+    def runner(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout="plughw:CARD=Device,DEV=0\n",
+            stderr="",
+        )
+
+    results = module.check_preflight(
+        settings(),
+        command_runner=runner,
+        executable_finder=lambda _name: "/usr/bin/arecord",
+        path_exists=lambda _path: True,
+        distribution_lookup=versions.get,
+        module_origin_lookup=lambda _name: "/usr/lib/python3/dist-packages/RPi/GPIO/__init__.py",
+        requirements_lookup=lambda _name: requirements,
+    )
+    return next(result for result in results if result.name == "Blinka metadata")
 
 
 def test_help_exposes_only_bounded_real_hardware_checks() -> None:
@@ -135,6 +167,7 @@ def test_off_r4_is_an_honest_skip_with_exit_two_and_no_checks(
         settings_loader=settings_loader,
         distribution_lookup=unexpected_gpio_probe,
         module_origin_lookup=unexpected_gpio_probe,
+        requirements_lookup=unexpected_gpio_probe,
     )
 
     output = capsys.readouterr().out
@@ -222,7 +255,7 @@ def test_preflight_fails_when_classic_rpi_gpio_distribution_shadows_bookworm() -
 
     assert result.status == "FAIL"
     assert "classic RPi.GPIO 0.7.1" in result.detail
-    assert "pip uninstall -y RPi.GPIO" in result.detail
+    assert "fresh official-PyPI venv" in result.detail
 
 
 def test_preflight_fails_when_lcd_enabled_without_rpi_lgpio() -> None:
@@ -237,6 +270,66 @@ def test_preflight_fails_when_lcd_enabled_without_rpi_lgpio() -> None:
 
     assert result.status == "FAIL"
     assert "rpi-lgpio is missing" in result.detail
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        "RPi.GPIO",
+        "rpi_gpio>=0.7.2; platform_machine == 'aarch64'",
+        " RPI-GPIO[extra] @ https://example.invalid/classic.whl ",
+    ],
+)
+def test_requirement_name_parser_canonicalizes_rpi_gpio_without_packaging(
+    requirement: str,
+) -> None:
+    module = load_script()
+
+    assert module._canonical_requirement_name(requirement) == "rpi-gpio"
+
+
+def test_preflight_passes_official_blinka_requirements() -> None:
+    module = load_script()
+
+    result = blinka_preflight_result(
+        module,
+        (
+            "Adafruit-PlatformDetect>=3.70.1",
+            "Adafruit-PureIO>=1.1.7",
+            'sysv_ipc>=1.1.0; sys_platform == "linux"',
+        ),
+    )
+
+    assert result.status == "PASS"
+    assert "official-compatible" in result.detail
+
+
+def test_preflight_fails_piwheels_blinka_even_after_classic_gpio_was_removed() -> None:
+    module = load_script()
+
+    result = blinka_preflight_result(
+        module,
+        (
+            "Adafruit-PlatformDetect>=3.70.1",
+            'RPi.GPIO>=0.7.1; platform_machine == "aarch64"',
+            "rpi_ws281x>=5.0.0",
+        ),
+    )
+
+    assert result.status == "FAIL"
+    assert "requires RPi.GPIO" in result.detail
+    assert "piwheels rebuild" in result.detail
+    assert "fresh official-PyPI venv" in result.detail
+
+
+def test_preflight_fails_sensibly_when_blinka_is_missing_for_enabled_lcd() -> None:
+    module = load_script()
+
+    result = blinka_preflight_result(module, None)
+
+    assert result.status == "FAIL"
+    assert "Adafruit-Blinka is missing" in result.detail
+    assert "LCD_ENABLED is true" in result.detail
 
 
 def test_audio_check_captures_raw_pcm_to_memory_and_reports_rms_without_secret(
@@ -429,7 +522,10 @@ def test_documentation_preserves_friday_serial_path_and_exact_r4_setup() -> None
         "python3-spidev",
     ):
         assert package in guide
-    assert "pip install '.[dev,r4]'" in guide
+    assert (
+        "PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip install "
+        "--index-url https://pypi.org/simple -e '.[dev,r4]'"
+    ) in guide
     assert "OPENAI_API_KEY=" in guide
     assert "OPENAI_API_KEY=sk-" not in guide
     assert "raspi-config nonint do_spi 0" in guide
@@ -486,21 +582,35 @@ def test_blank_key_guide_uses_disabled_ui_and_direct_localhost_put() -> None:
     assert "Turning listening on is rejected" not in guide
 
 
-def test_guide_removes_classic_gpio_wheel_and_verifies_bookworm_compatibility() -> None:
+def test_r4_extra_pins_the_verified_official_blinka_version() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+    assert "Adafruit-Blinka==9.1.0" in project["project"]["optional-dependencies"]["r4"]
+
+
+def test_guide_installs_official_blinka_in_a_fresh_verified_environment() -> None:
     guide = (ROOT / "docs" / "r4-speech-captions.md").read_text(encoding="utf-8")
-    install = ".venv/bin/python -m pip install '.[dev,r4]'"
-    cleanup = ".venv/bin/python -m pip uninstall -y RPi.GPIO"
+    prose = " ".join(guide.split())
+    install = (
+        "PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip install "
+        "--index-url https://pypi.org/simple -e '.[dev,r4]'"
+    )
     gpio_import = "import RPi.GPIO as GPIO"
 
     assert install in guide
-    assert cleanup in guide
-    assert guide.index(install) < guide.index(cleanup) < guide.index(gpio_import)
-    assert "before any application or hardware import" in guide
-    assert "resolver metadata" in guide
-    assert "reveals Debian's `rpi-lgpio`" in guide
+    assert guide.index(install) < guide.index(gpio_import)
+    assert "fresh" in guide
+    assert "/etc/pip.conf" in guide
+    assert "piwheels" in guide
+    assert "official PyPI" in guide
+    assert "Adafruit-Blinka==9.1.0" in guide
     assert ".venv/bin/python -m pip show rpi-lgpio" in guide
     assert ".venv/bin/python -m pip show RPi.GPIO" in guide
     assert "/usr/lib/python3/dist-packages/RPi/GPIO/__init__.py" in guide
     assert 'GPIO.VERSION == "0.7.2"' in guide
-    assert "Do not use a generic `pip check`" in guide
-    assert "Do not also install the classic `RPi.GPIO` package" not in guide
+    assert ".venv/bin/python -m pip check" in guide
+    assert "No broken requirements found." in guide
+    assert "pip uninstall -y RPi.GPIO" not in guide
+    assert "resolver metadata mismatch" not in guide
+    assert "observes SPI and stable serial paths" in prose
+    assert "reports only whether an OpenAI credential is configured" in prose

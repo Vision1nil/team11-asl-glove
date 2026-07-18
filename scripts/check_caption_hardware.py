@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,9 @@ SinkFactory = Callable[..., DisplaySink]
 RendererFactory = Callable[[], CaptionFrameRenderer]
 DistributionLookup = Callable[[str], str | None]
 ModuleOriginLookup = Callable[[str], str | None]
+RequirementsLookup = Callable[[str], tuple[str, ...] | None]
+
+_REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +137,21 @@ def _distribution_version(name: str) -> str | None:
         return None
 
 
+def _distribution_requirements(name: str) -> tuple[str, ...] | None:
+    try:
+        requirements = importlib_metadata.requires(name)
+    except importlib_metadata.PackageNotFoundError:
+        return None
+    return tuple(requirements or ())
+
+
+def _canonical_requirement_name(requirement: str) -> str | None:
+    match = _REQUIREMENT_NAME.match(requirement)
+    if match is None:
+        return None
+    return re.sub(r"[-_.]+", "-", match.group(1)).lower()
+
+
 def _module_origin(name: str) -> str | None:
     try:
         specification = importlib_util.find_spec(name)
@@ -141,6 +160,43 @@ def _module_origin(name: str) -> str | None:
     if specification is None or not isinstance(specification.origin, str):
         return None
     return specification.origin
+
+
+def _blinka_metadata_result(
+    settings: Settings,
+    *,
+    requirements_lookup: RequirementsLookup,
+) -> CheckResult:
+    requirements = requirements_lookup("Adafruit-Blinka")
+    if requirements is None:
+        status: CheckStatus = "FAIL" if settings.lcd_enabled else "WARN"
+        return CheckResult(
+            status,
+            "Blinka metadata",
+            (
+                "Adafruit-Blinka is missing while LCD_ENABLED is true"
+                if settings.lcd_enabled
+                else "Adafruit-Blinka is missing; the optional LCD remains disabled"
+            ),
+        )
+
+    names = {
+        name
+        for requirement in requirements
+        if (name := _canonical_requirement_name(requirement)) is not None
+    }
+    if "rpi-gpio" in names:
+        return CheckResult(
+            "FAIL",
+            "Blinka metadata",
+            "installed Adafruit-Blinka requires RPi.GPIO; this indicates the "
+            "piwheels rebuild, so create a fresh official-PyPI venv",
+        )
+    return CheckResult(
+        "PASS",
+        "Blinka metadata",
+        "installed Adafruit-Blinka requirements are official-compatible",
+    )
 
 
 def _gpio_compatibility_result(
@@ -154,8 +210,8 @@ def _gpio_compatibility_result(
         return CheckResult(
             "FAIL",
             "GPIO compatibility",
-            f"classic RPi.GPIO {classic_version} is installed; run "
-            ".venv/bin/python -m pip uninstall -y RPi.GPIO",
+            f"classic RPi.GPIO {classic_version} is installed; discard this "
+            "environment and create a fresh official-PyPI venv",
         )
 
     if not settings.lcd_enabled:
@@ -197,6 +253,7 @@ def check_preflight(
     path_exists: Callable[[Path], bool] = Path.exists,
     distribution_lookup: DistributionLookup = _distribution_version,
     module_origin_lookup: ModuleOriginLookup = _module_origin,
+    requirements_lookup: RequirementsLookup = _distribution_requirements,
 ) -> list[CheckResult]:
     """Inspect configuration and devices without opening either hardware stream."""
     results: list[CheckResult] = []
@@ -287,11 +344,17 @@ def check_preflight(
                 f"{SPI_DEVICE_PATH} is missing; the optional LCD remains disabled",
             )
         )
-    results.append(
-        _gpio_compatibility_result(
-            settings,
-            distribution_lookup=distribution_lookup,
-            module_origin_lookup=module_origin_lookup,
+    results.extend(
+        (
+            _blinka_metadata_result(
+                settings,
+                requirements_lookup=requirements_lookup,
+            ),
+            _gpio_compatibility_result(
+                settings,
+                distribution_lookup=distribution_lookup,
+                module_origin_lookup=module_origin_lookup,
+            ),
         )
     )
 
@@ -516,6 +579,7 @@ def run(
     path_exists: Callable[[Path], bool] = Path.exists,
     distribution_lookup: DistributionLookup = _distribution_version,
     module_origin_lookup: ModuleOriginLookup = _module_origin,
+    requirements_lookup: RequirementsLookup = _distribution_requirements,
     sink_factory: SinkFactory = create_display_sink,
     renderer_factory: RendererFactory = CaptionFrameRenderer,
     sleeper: Callable[[float], None] = time.sleep,
@@ -556,6 +620,7 @@ def run(
                 path_exists=path_exists,
                 distribution_lookup=distribution_lookup,
                 module_origin_lookup=module_origin_lookup,
+                requirements_lookup=requirements_lookup,
             )
         )
     if args.check in {"audio", "all"}:
