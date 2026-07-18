@@ -47,6 +47,18 @@ class ActivateModelRequest(BaseModel):
     model_id: str
 
 
+class TrainModelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    display_name: str | None = None
+
+
+class RenameModelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    display_name: str
+
+
 class DeleteModelRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -147,6 +159,7 @@ def create_app(
             "invalid_dataset_id",
             "invalid_display_name",
             "invalid_model_id",
+            "invalid_model_name",
             "confirmation_mismatch",
         }:
             status_code = http_status.HTTP_422_UNPROCESSABLE_CONTENT
@@ -206,9 +219,13 @@ def create_app(
         return {"operation_id": operation_id}
 
     @app.post("/api/model/train", status_code=http_status.HTTP_202_ACCEPTED)
-    async def train_current_dataset() -> dict[str, str]:
+    async def train_current_dataset(
+        request: TrainModelRequest | None = None,
+    ) -> dict[str, str]:
         try:
-            operation_id = await configured_workflow().start_model_training()
+            operation_id = await configured_workflow().start_model_training(
+                request.display_name if request is not None else None
+            )
         except WorkflowError as exc:
             raise workflow_http_error(exc) from exc
         return {"operation_id": operation_id}
@@ -228,6 +245,19 @@ def create_app(
     async def activate_saved_model(request: ActivateModelRequest) -> dict[str, object]:
         try:
             return await configured_workflow().activate_saved_model(request.model_id)
+        except WorkflowError as exc:
+            raise workflow_http_error(exc) from exc
+
+    @app.put("/api/models/{model_id}/name")
+    async def rename_saved_model(
+        model_id: str,
+        request: RenameModelRequest,
+    ) -> dict[str, str]:
+        try:
+            return await configured_workflow().rename_saved_model(
+                model_id,
+                request.display_name,
+            )
         except WorkflowError as exc:
             raise workflow_http_error(exc) from exc
 

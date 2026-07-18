@@ -160,6 +160,50 @@ def test_publication_layout_manifest_and_hashes_are_complete(
     assert set(payload["runtime"]) == {"joblib", "numpy", "python", "scikit_learn"}
 
 
+def test_custom_display_name_is_mutable_without_changing_model_artifact(
+    tmp_path: Path,
+    trained: tuple[DatasetCatalog, TrainingResult],
+) -> None:
+    _, result = trained
+
+    publish_model(
+        result,
+        tmp_path,
+        model_id="model-named",
+        created_at=datetime(2026, 7, 16, 21, 0, tzinfo=UTC),
+        display_name="Friday baseline",
+    )
+    model_path = tmp_path / "model-named"
+    manifest_before = (model_path / "manifest.json").read_bytes()
+    model_before = (model_path / "model.joblib").read_bytes()
+
+    assert artifacts_module.read_model_display_name(model_path) == "Friday baseline"
+
+    artifacts_module.set_model_display_name(
+        tmp_path,
+        "model-named",
+        "Best glove fit",
+    )
+
+    assert artifacts_module.read_model_display_name(model_path) == "Best glove fit"
+    assert (model_path / "manifest.json").read_bytes() == manifest_before
+    assert (model_path / "model.joblib").read_bytes() == model_before
+
+
+def test_model_display_name_rejects_blank_and_control_text(tmp_path: Path) -> None:
+    model_path = tmp_path / "model-existing"
+    model_path.mkdir()
+
+    assert artifacts_module.read_model_display_name(model_path) == "model-existing"
+    with pytest.raises(ModelArtifactError) as blank:
+        artifacts_module.set_model_display_name(tmp_path, "model-existing", "   ")
+    with pytest.raises(ModelArtifactError) as control:
+        artifacts_module.set_model_display_name(tmp_path, "model-existing", "bad\nname")
+
+    assert blank.value.code == "invalid_model_name"
+    assert control.value.code == "invalid_model_name"
+
+
 def test_ready_status_is_inspectable_without_unpickling(
     tmp_path: Path,
     trained: tuple[DatasetCatalog, TrainingResult],

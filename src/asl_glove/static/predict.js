@@ -126,7 +126,7 @@ function renderModelOptions(activeModelId = null) {
     ...savedModels.map((model) => {
       const option = document.createElement("option");
       option.value = model.model_id;
-      option.textContent = `${model.model_id}${model.active ? " · ACTIVE" : ""}`;
+      option.textContent = `${model.display_name || model.model_id} · ${model.model_id}${model.active ? " · ACTIVE" : ""}`;
       return option;
     }),
   );
@@ -166,7 +166,10 @@ async function activateSelectedModel() {
       body: { model_id: selected.model_id },
     });
     await loadSavedModels();
-    text(elements.modelManagementMessage, `${selected.model_id} is active`);
+    text(
+      elements.modelManagementMessage,
+      `${selected.display_name || selected.model_id} is active`,
+    );
   } catch (error) {
     setError(error.message || "The saved model could not be activated.");
   } finally {

@@ -45,6 +45,8 @@ from asl_glove.model_artifacts import (
     load_current_model,
     load_current_registry_model,
     publish_model,
+    set_model_display_name,
+    validate_model_display_name,
 )
 from asl_glove.modeling import (
     MIN_RECORDINGS_PER_CLASS,
@@ -320,6 +322,7 @@ class WorkflowCoordinator:
             "models": [
                 {
                     "model_id": item.model_id,
+                    "display_name": item.display_name,
                     "created_at": item.created_at,
                     "active": item.active,
                     "status": item.status,
@@ -384,6 +387,33 @@ class WorkflowCoordinator:
                 "dataset_id": entry.dataset_id,
                 "dataset_revision_id": entry.dataset_revision_id,
             }
+
+    async def rename_saved_model(
+        self,
+        model_id: object,
+        display_name: object,
+    ) -> dict[str, str]:
+        if not isinstance(model_id, str):
+            raise WorkflowError("invalid_model_id", "Model ID must be text")
+        try:
+            normalized_name = validate_model_display_name(display_name)
+        except ModelArtifactError as exc:
+            raise WorkflowError(exc.code, str(exc)) from exc
+        async with self._guard:
+            self._ensure_open()
+            if self._active_task is not None:
+                raise self._busy_error()
+            try:
+                await asyncio.to_thread(
+                    set_model_display_name,
+                    self._model_root,
+                    model_id,
+                    normalized_name,
+                )
+            except ModelArtifactError as exc:
+                code = "saved_model_not_found" if exc.code == "model_missing" else exc.code
+                raise WorkflowError(code, str(exc)) from exc
+            return {"model_id": model_id, "display_name": normalized_name}
 
     async def delete_saved_model(
         self,
@@ -549,8 +579,14 @@ class WorkflowCoordinator:
             ),
         )
 
-    async def start_model_training(self) -> str:
+    async def start_model_training(self, display_name: object | None = None) -> str:
         await self._ensure_not_busy()
+        normalized_name: str | None = None
+        if display_name is not None:
+            try:
+                normalized_name = validate_model_display_name(display_name)
+            except ModelArtifactError as exc:
+                raise WorkflowError(exc.code, str(exc)) from exc
         if self._catalog.issues:
             raise WorkflowError(
                 "dataset_issues",
@@ -565,7 +601,11 @@ class WorkflowCoordinator:
         catalog = self._catalog
         return await self._start(
             "model_training",
-            lambda operation_id: self._run_model_training(operation_id, catalog),
+            lambda operation_id: self._run_model_training(
+                operation_id,
+                catalog,
+                normalized_name,
+            ),
         )
 
     async def start_prediction(self) -> str:
@@ -711,6 +751,7 @@ class WorkflowCoordinator:
         self,
         operation_id: str,
         catalog: DatasetCatalog,
+        display_name: str | None,
     ) -> None:
         await self.hub.patch_sections(
             model={"status": "training", "message": "Training Random Forest"},
@@ -728,6 +769,7 @@ class WorkflowCoordinator:
                 result,
                 self._model_root,
                 activation_gate=activation_gate,
+                display_name=display_name,
             )
 
         worker = asyncio.create_task(asyncio.to_thread(train_and_publish))
