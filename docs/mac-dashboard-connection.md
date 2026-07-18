@@ -193,3 +193,15 @@ asl-glove-site stop
 The helper forwards exactly
 `127.0.0.1:8000:127.0.0.1:8000`. If another local process owns port 8000, it
 stops with a clear error instead of terminating that process.
+
+If the page cannot be reached, inspect the R4 service before changing any IP
+address:
+
+```bash
+ssh asl-r4 'systemctl --user status asl-glove-dashboard.service --no-pager'
+ssh asl-r4 'journalctl --user-unit asl-glove-dashboard.service -n 80 --no-pager'
+asl-glove-site status
+```
+
+The site URL remains <http://127.0.0.1:8000/> on the Mac even when the R4's
+Wi-Fi address changes; `team11.local` and the SSH tunnel handle that change.

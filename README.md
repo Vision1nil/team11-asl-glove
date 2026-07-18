@@ -10,7 +10,7 @@ The ESP32 samples five flex-sensor voltage dividers and emits versioned newline-
 
 ## Current status
 
-The R4 has been reimaged with 64-bit Debian 12 and is reachable through Raspberry Pi Connect and key-based SSH. Commit `ce6d8f8` is deployed at `/home/team11/asl-glove`; its clean Python 3.11 virtual environment passes all 294 tests on the R4. The root, training, prediction, and status routes pass both explicit-demo and real-serial smoke checks through a loopback SSH tunnel.
+The R4 has been reimaged with 64-bit Debian 12 and is reachable through Raspberry Pi Connect and key-based SSH. The root, training, prediction, and status routes run from one loopback-only FastAPI service and are reached from the Mac through an SSH tunnel. The release gate runs the full Python suite, Ruff, formatting, static dashboard contracts, and a rendered narrow-viewport check before deployment.
 
 The connected controller is hardware-identified as an Adafruit Feather ESP32-S3 2MB PSRAM at the stable path `/dev/serial/by-id/usb-Adafruit_Feather_ESP32-S3_70:04:1d:ce:00:1c-if00`. The R4 has checksum-verified Arduino CLI 1.5.1 and Espressif core 3.3.10 installed, and the production sketch compiles for the exact `esp32:esp32:adafruit_feather_esp32s3` target.
 
@@ -40,6 +40,7 @@ The current R4 layout is:
 ```text
 /home/team11/asl-glove                    deployed source and virtual environment
 /home/team11/asl-glove-runtime/recordings immutable raw recordings
+/home/team11/asl-glove-runtime/datasets   named dataset registry and revisions
 /home/team11/asl-glove-runtime/models     generated model artifacts
 ```
 
@@ -85,6 +86,29 @@ asl-glove-site stop
 
 Then use <http://127.0.0.1:8000/train> or
 <http://127.0.0.1:8000/predict>.
+
+## Dataset and model workflow
+
+The Train page owns the complete local workflow:
+
+1. Select an existing dataset and choose **Use dataset**, or enter a name and create a fresh one.
+2. Create a new session after every dataset switch.
+3. Record A, B, and C examples. Each completed capture is appended to one immutable revision of the active dataset.
+4. Train when every label has at least five clean recordings.
+5. Select a saved model and choose **Use model**. Merely changing a selector never activates anything.
+
+The Predict page has the same explicit saved-model selector. A model stays bound to the exact historical dataset revision it trained on, so starting a fresh training dataset does not make an older valid model stale.
+
+Deletion is permanent and local to the R4:
+
+- model deletion requires typing the exact model ID;
+- dataset deletion requires typing the exact display name;
+- deleting a dataset also removes every recording it has ever owned and its dependent models;
+- deleting the active dataset activates one fresh empty replacement;
+- deleting the active model leaves prediction disabled until another saved model is activated.
+
+Raw recordings and generated models remain outside Git. Back up
+`/home/team11/asl-glove-runtime` before a live migration or a destructive cleanup.
 
 ## Run the dashboard on the Mac
 
