@@ -620,6 +620,8 @@ def test_guide_installs_official_blinka_in_a_fresh_verified_environment() -> Non
     assert "Do not downgrade pip" in guide
     assert "Do not install another Send2Trash" in guide
     assert "targeted checks above" in guide
+    assert "`pip check` verification" not in guide
+    assert "targeted preflight verification" in guide
     assert "pip uninstall -y RPi.GPIO" not in guide
     assert "resolver metadata mismatch" not in guide
     assert "observes SPI and stable serial paths" in prose

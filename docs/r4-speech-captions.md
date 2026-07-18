@@ -537,7 +537,7 @@ Power off before rechecking VIN voltage, common ground, SCK GPIO11, MOSI
 GPIO10, CS GPIO8, D/C GPIO25, and RST GPIO24. Confirm the candidate environment
 was created fresh with `--system-site-packages` and the documented
 official-PyPI install command, then repeat the metadata, GPIO import, and
-`pip check` verification. Leave `LCD_BACKLIGHT_PIN` blank when `BL` is
+targeted preflight verification. Leave `LCD_BACKLIGHT_PIN` blank when `BL` is
 disconnected or pulled high.
 
 ### The caption page loads but listening will not start
