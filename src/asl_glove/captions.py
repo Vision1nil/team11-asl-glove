@@ -9,9 +9,21 @@ mutate the stored session.
 
 from __future__ import annotations
 
+import asyncio
+import math
 from collections import OrderedDict, deque
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
-from typing import Literal, TypeAlias
+from numbers import Real
+from typing import Literal, Protocol, TypeAlias
+
+from asl_glove.openai_transcription import (
+    TranscriptCompleted,
+    TranscriptDelta,
+    TranscriptionEvent,
+    TranscriptionItemRegistered,
+)
 
 CaptionStatus: TypeAlias = Literal[
     "not_listening",
@@ -325,3 +337,434 @@ class CaptionState:
 def default_caption_dashboard_state() -> CaptionDashboardState:
     """Build the exact fresh caption section used by the dashboard hub."""
     return CaptionState().dashboard_state()
+
+
+class CaptionSession(Protocol):
+    """One fresh, controller-owned streaming transcription session.
+
+    ``start`` does not return until the provider handshake is complete and the
+    session is genuinely ready for microphone audio. ``receive`` yields typed,
+    item-keyed transcript events. ``stop`` must be idempotent and interrupt a
+    concurrent ``start`` or ``receive`` call so controller cleanup stays
+    bounded.
+    """
+
+    async def start(self) -> None: ...
+
+    async def receive(self) -> TranscriptionEvent: ...
+
+    async def stop(self) -> None: ...
+
+
+CaptionSessionFactory: TypeAlias = Callable[[], CaptionSession]
+
+
+class CaptionDisplayOutput(Protocol):
+    """Non-blocking semantic display boundary implemented by the LCD worker."""
+
+    async def start(self) -> None: ...
+
+    async def submit(self, view: CaptionDisplayView) -> bool: ...
+
+    async def close(self) -> None: ...
+
+
+class CaptionDashboardHub(Protocol):
+    """Small hub surface needed by the controller without importing ``hub``."""
+
+    async def patch_sections(self, **sections: dict[str, object]) -> int: ...
+
+
+class CaptionControllerError(RuntimeError):
+    """A stable, credential-safe controller failure suitable for HTTP output."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@dataclass(slots=True)
+class _CaptionRun:
+    generation: int
+    session: CaptionSession
+    ready: asyncio.Future[CaptionSnapshot]
+    lifecycle_task: asyncio.Task[None] | None = None
+    stop_task: asyncio.Task[None] | None = None
+    shutdown_task: asyncio.Task[CaptionSnapshot] | None = None
+
+
+def _consume_task_result(task: asyncio.Task[object]) -> None:
+    with suppress(asyncio.CancelledError, Exception):
+        task.result()
+
+
+class CaptionController:
+    """Race-safe owner of the speech session, dashboard state, and LCD view.
+
+    A controller uses one short lock for desired-state and generation changes;
+    provider and display I/O always happens after releasing that lock. Every ON
+    cycle constructs exactly one new ``CaptionSession``. Concurrent callers
+    share its readiness future, and every OFF request shares one cleanup task.
+    """
+
+    def __init__(
+        self,
+        *,
+        hub: CaptionDashboardHub,
+        session_factory: CaptionSessionFactory | None,
+        state: CaptionState | None = None,
+        display: CaptionDisplayOutput | None = None,
+        cleanup_timeout_s: float = 1.0,
+    ) -> None:
+        if (
+            isinstance(cleanup_timeout_s, bool)
+            or not isinstance(cleanup_timeout_s, Real)
+            or not math.isfinite(cleanup_timeout_s)
+            or cleanup_timeout_s <= 0
+        ):
+            raise ValueError("cleanup_timeout_s must be a finite positive real number")
+        self.hub = hub
+        self._session_factory = session_factory
+        self._state = state or CaptionState()
+        self._display = display
+        self._cleanup_timeout_s = float(cleanup_timeout_s)
+        self._lock = asyncio.Lock()
+        self._publication_lock = asyncio.Lock()
+        self._generation = 0
+        self._desired_enabled = False
+        self._active: _CaptionRun | None = None
+        self._started = False
+        self._shutting_down = False
+        self._shutdown_complete = False
+        self._shutdown_task: asyncio.Task[None] | None = None
+        self._display_closed = False
+
+    @property
+    def worker_running(self) -> bool:
+        run = self._active
+        return bool(
+            run is not None and run.lifecycle_task is not None and not run.lifecycle_task.done()
+        )
+
+    async def current_snapshot(self) -> CaptionSnapshot:
+        """Return one immutable view synchronized with controller transitions."""
+        async with self._lock:
+            return self._state.snapshot
+
+    async def startup(self) -> CaptionSnapshot:
+        """Publish availability and initialize the optional display exactly once."""
+        async with self._lock:
+            if self._shutdown_complete:
+                raise CaptionControllerError(
+                    "captions_shutdown",
+                    "Caption listening has already shut down.",
+                )
+            if self._started:
+                return self._state.snapshot
+            self._started = True
+            self._state.stop()
+            snapshot = self._state.set_available(self._session_factory is not None)
+
+        await self._publish_dashboard(snapshot)
+        if self._display is not None:
+            try:
+                await self._display.start()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await self.report_display_error("LCD display unavailable.")
+        await self._submit_display(snapshot.display_view())
+        return await self.current_snapshot()
+
+    async def set_listening(self, enabled: bool) -> CaptionSnapshot:
+        """Apply an explicit desired listening state; this is never a toggle."""
+        if not isinstance(enabled, bool):
+            raise TypeError("enabled must be a boolean")
+        if enabled:
+            return await self._enable()
+        return await self._disable()
+
+    async def _enable(self) -> CaptionSnapshot:
+        while True:
+            stale_shutdown: asyncio.Task[CaptionSnapshot] | None = None
+            failure_snapshot: CaptionSnapshot | None = None
+            failure: CaptionControllerError | None = None
+            async with self._lock:
+                if not self._started or self._shutting_down or self._shutdown_complete:
+                    raise CaptionControllerError(
+                        "captions_not_running",
+                        "Caption listening is not running on this R4.",
+                    )
+                if self._session_factory is None or not self._state.snapshot.available:
+                    raise CaptionControllerError(
+                        "captions_unavailable",
+                        "Caption listening is unavailable on this R4.",
+                    )
+
+                active = self._active
+                if active is not None and self._desired_enabled:
+                    ready = active.ready
+                    break
+                if active is not None:
+                    if active.shutdown_task is None:
+                        self._generation += 1
+                        stopping = self._state.mark_stopping()
+                        active.shutdown_task = asyncio.create_task(
+                            self._shutdown_run(active, stopping),
+                            name=f"caption-stop-{active.generation}",
+                        )
+                    stale_shutdown = active.shutdown_task
+                else:
+                    try:
+                        session = self._session_factory()
+                    except Exception:
+                        self._desired_enabled = False
+                        failure_snapshot = self._state.fail("Unable to start caption listening.")
+                        failure = CaptionControllerError(
+                            "caption_start_failed",
+                            "Unable to start caption listening.",
+                        )
+                    else:
+                        self._generation += 1
+                        self._desired_enabled = True
+                        starting = self._state.start()
+                        ready = asyncio.get_running_loop().create_future()
+                        active = _CaptionRun(
+                            generation=self._generation,
+                            session=session,
+                            ready=ready,
+                        )
+                        self._active = active
+                        active.lifecycle_task = asyncio.create_task(
+                            self._run_session(active, starting),
+                            name=f"caption-session-{active.generation}",
+                        )
+                        break
+
+            if failure_snapshot is not None and failure is not None:
+                await self._publish(failure_snapshot)
+                raise failure
+            if stale_shutdown is not None:
+                await asyncio.shield(stale_shutdown)
+                continue
+            await asyncio.sleep(0)
+
+        try:
+            await asyncio.shield(ready)
+        except CaptionControllerError:
+            lifecycle = active.lifecycle_task
+            if lifecycle is not None:
+                await self._wait_task_bounded(lifecycle)
+            raise
+        return await self.current_snapshot()
+
+    async def _disable(self) -> CaptionSnapshot:
+        shutdown_task: asyncio.Task[CaptionSnapshot] | None = None
+        off_snapshot: CaptionSnapshot | None = None
+        async with self._lock:
+            active = self._active
+            if active is None:
+                self._desired_enabled = False
+                self._generation += 1
+                off_snapshot = self._state.stop()
+            else:
+                if active.shutdown_task is None:
+                    self._desired_enabled = False
+                    self._generation += 1
+                    stopping = self._state.mark_stopping()
+                    active.shutdown_task = asyncio.create_task(
+                        self._shutdown_run(active, stopping),
+                        name=f"caption-stop-{active.generation}",
+                    )
+                shutdown_task = active.shutdown_task
+
+        if off_snapshot is not None:
+            await self._publish(off_snapshot)
+            return await self.current_snapshot()
+        assert shutdown_task is not None
+        await asyncio.shield(shutdown_task)
+        return await self.current_snapshot()
+
+    async def _run_session(
+        self,
+        run: _CaptionRun,
+        starting: CaptionSnapshot,
+    ) -> None:
+        failure_snapshot: CaptionSnapshot | None = None
+        try:
+            if not await self._publish(starting, run=run):
+                return
+            await run.session.start()
+
+            async with self._lock:
+                if not self._run_is_current(run):
+                    return
+                listening = self._state.mark_listening()
+            if not await self._publish(listening, run=run):
+                return
+            if not run.ready.done():
+                run.ready.set_result(listening)
+
+            while True:
+                event = await run.session.receive()
+                async with self._lock:
+                    if not self._run_is_current(run):
+                        continue
+                    before = self._state.snapshot
+                    after = self._apply_event(event)
+                if after != before:
+                    await self._publish(after, run=run)
+        except asyncio.CancelledError:
+            if not run.ready.done() and run.shutdown_task is None:
+                run.ready.set_result(await self.current_snapshot())
+            raise
+        except Exception:
+            async with self._lock:
+                if self._run_is_current(run):
+                    before_ready = not run.ready.done()
+                    self._desired_enabled = False
+                    failure_message = (
+                        "Unable to start caption listening."
+                        if before_ready
+                        else "Caption listening stopped unexpectedly."
+                    )
+                    failure_snapshot = self._state.fail(failure_message)
+                    if before_ready:
+                        run.ready.set_exception(
+                            CaptionControllerError(
+                                "caption_start_failed",
+                                "Unable to start caption listening.",
+                            )
+                        )
+            if failure_snapshot is not None:
+                await self._publish(failure_snapshot)
+        finally:
+            await self._stop_run_once(run)
+            async with self._lock:
+                if self._active is run and run.shutdown_task is None:
+                    self._active = None
+                if not run.ready.done() and run.shutdown_task is None:
+                    run.ready.set_result(self._state.snapshot)
+
+    def _run_is_current(self, run: _CaptionRun) -> bool:
+        return (
+            self._active is run
+            and self._desired_enabled
+            and run.generation == self._generation
+            and self._state.snapshot.enabled
+        )
+
+    def _apply_event(self, event: TranscriptionEvent) -> CaptionSnapshot:
+        if isinstance(event, TranscriptionItemRegistered):
+            return self._state.register_item(event.item_id)
+        if isinstance(event, TranscriptDelta):
+            return self._state.append_delta(event.item_id, event.text)
+        if isinstance(event, TranscriptCompleted):
+            return self._state.complete(event.item_id, event.text)
+        raise TypeError("Unsupported transcription event")
+
+    async def _shutdown_run(
+        self,
+        run: _CaptionRun,
+        stopping: CaptionSnapshot,
+    ) -> CaptionSnapshot:
+        await self._publish(stopping)
+        await self._stop_run_once(run)
+        lifecycle = run.lifecycle_task
+        if lifecycle is not None and lifecycle is not asyncio.current_task():
+            if not lifecycle.done():
+                lifecycle.cancel()
+            await self._wait_task_bounded(lifecycle)
+
+        async with self._lock:
+            if self._active is run:
+                self._active = None
+            stopped = self._state.stop()
+            if not run.ready.done():
+                run.ready.set_result(stopped)
+        await self._publish(stopped)
+        return stopped
+
+    async def _stop_run_once(self, run: _CaptionRun) -> None:
+        async with self._lock:
+            if run.stop_task is None:
+                run.stop_task = asyncio.create_task(
+                    run.session.stop(),
+                    name=f"caption-session-cleanup-{run.generation}",
+                )
+            stop_task = run.stop_task
+        await self._wait_task_bounded(stop_task)
+
+    async def _wait_task_bounded(self, task: asyncio.Task[object]) -> None:
+        if task is asyncio.current_task():
+            return
+        done, _ = await asyncio.wait((task,), timeout=self._cleanup_timeout_s)
+        if task not in done:
+            task.cancel()
+            task.add_done_callback(_consume_task_result)
+            return
+        _consume_task_result(task)
+
+    async def _publish(
+        self,
+        snapshot: CaptionSnapshot,
+        *,
+        run: _CaptionRun | None = None,
+    ) -> bool:
+        async with self._publication_lock:
+            if run is not None:
+                async with self._lock:
+                    if not self._run_is_current(run):
+                        return False
+            await self._publish_dashboard(snapshot)
+            await self._submit_display(snapshot.display_view())
+            return True
+
+    async def _publish_dashboard(self, snapshot: CaptionSnapshot) -> None:
+        await self.hub.patch_sections(captions=snapshot.dashboard_state())
+
+    async def _submit_display(self, view: CaptionDisplayView) -> None:
+        if self._display is None or self._display_closed:
+            return
+        try:
+            await self._display.submit(view)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await self.report_display_error("LCD display unavailable.")
+
+    async def report_display_error(self, message: str | None) -> CaptionSnapshot:
+        """Publish a sanitized LCD failure without changing speech operation."""
+        safe_message = None if message is None else "LCD display unavailable."
+        async with self._lock:
+            before = self._state.snapshot
+            snapshot = self._state.set_display_error(safe_message)
+        if snapshot != before:
+            await self._publish_dashboard(snapshot)
+        return snapshot
+
+    async def shutdown(self) -> None:
+        """Stop transcription first, then close display output, all idempotently."""
+        async with self._lock:
+            if self._shutdown_task is None:
+                self._shutting_down = True
+                self._shutdown_task = asyncio.create_task(
+                    self._perform_shutdown(),
+                    name="caption-controller-shutdown",
+                )
+            shutdown_task = self._shutdown_task
+        await asyncio.shield(shutdown_task)
+
+    async def _perform_shutdown(self) -> None:
+        try:
+            await self._disable()
+        finally:
+            try:
+                if self._display is not None and not self._display_closed:
+                    close_task = asyncio.create_task(self._display.close())
+                    await self._wait_task_bounded(close_task)
+                    self._display_closed = True
+            finally:
+                async with self._lock:
+                    self._shutdown_complete = True

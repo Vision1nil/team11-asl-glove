@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 
+from asl_glove.captions import CaptionController, CaptionControllerError
 from asl_glove.capture import CaptureController
 from asl_glove.hub import DashboardSensorSource, SensorHub, run_sensor_source
 from asl_glove.packet_feed import PacketFeed
@@ -29,6 +30,14 @@ class TrainingCaptureRequest(BaseModel):
     label: Literal["A", "B", "C"]
 
 
+class CaptionListeningRequest(BaseModel):
+    """One explicit desired caption state; never an inversion command."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    enabled: bool
+
+
 def create_app(
     *,
     hub: SensorHub | None = None,
@@ -36,6 +45,7 @@ def create_app(
     packet_feed: PacketFeed | None = None,
     static_root: str | Path = DEFAULT_STATIC_ROOT,
     workflow: WorkflowCoordinator | None = None,
+    caption_controller: CaptionController | None = None,
     data_root: str | Path | None = None,
     model_root: str | Path | None = None,
 ) -> FastAPI:
@@ -58,28 +68,35 @@ def create_app(
         task: asyncio.Task[None] | None = None
         if workflow_coordinator is not None:
             await workflow_coordinator.initialize()
-        if source is not None:
-            task = asyncio.create_task(run_sensor_source(source, sensor_hub, sensor_packets))
         try:
+            if caption_controller is not None:
+                await caption_controller.startup()
+            if source is not None:
+                task = asyncio.create_task(run_sensor_source(source, sensor_hub, sensor_packets))
             yield
         finally:
             try:
-                if workflow_coordinator is not None:
-                    await workflow_coordinator.shutdown()
+                if caption_controller is not None:
+                    await caption_controller.shutdown()
             finally:
                 try:
-                    if task is not None:
-                        task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await task
+                    if workflow_coordinator is not None:
+                        await workflow_coordinator.shutdown()
                 finally:
-                    await sensor_packets.close()
+                    try:
+                        if task is not None:
+                            task.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await task
+                    finally:
+                        await sensor_packets.close()
 
     app = FastAPI(title="Team 11 ASL Glove", lifespan=lifespan)
     app.state.hub = sensor_hub
     app.state.source = source
     app.state.packet_feed = sensor_packets
     app.state.workflow = workflow_coordinator
+    app.state.caption_controller = caption_controller
     app.mount("/static", StaticFiles(directory=assets), name="static")
 
     @app.get("/api/health")
@@ -95,6 +112,30 @@ def create_app(
     async def status() -> dict[str, object]:
         _, state = await sensor_hub.snapshot()
         return state
+
+    def configured_caption_controller() -> CaptionController:
+        if caption_controller is None:
+            raise HTTPException(
+                status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "captions_not_configured",
+                    "message": "Caption listening is not configured on this R4.",
+                },
+            )
+        return caption_controller
+
+    @app.put("/api/captions/listening")
+    async def set_caption_listening(
+        request: CaptionListeningRequest,
+    ) -> dict[str, object]:
+        try:
+            snapshot = await configured_caption_controller().set_listening(request.enabled)
+        except CaptionControllerError as exc:
+            raise HTTPException(
+                status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": exc.code, "message": exc.message},
+            ) from exc
+        return snapshot.dashboard_state()
 
     def configured_workflow() -> WorkflowCoordinator:
         if workflow_coordinator is None:
