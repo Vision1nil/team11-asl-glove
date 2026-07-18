@@ -329,6 +329,14 @@ def check_audio(
             "microphone",
             f"arecord failed for {settings.audio_device}; check AUDIO_DEVICE and USB access",
         )
+    captured_samples = len(pcm) // 2
+    if len(pcm) % 2 or captured_samples != sample_count:
+        return CheckResult(
+            "FAIL",
+            "microphone",
+            f"{settings.audio_device} returned {captured_samples} of "
+            f"{sample_count} samples; capture is incomplete",
+        )
     try:
         rms, captured_samples = _pcm_rms(pcm)
     except ValueError:
@@ -406,9 +414,9 @@ def check_lcd(
             "real LCD check failed; verify SPI, dependencies, wiring, and pin settings",
         )
     return CheckResult(
-        "PASS",
+        "WARN",
         "LCD",
-        "displayed the static test frame, then the exact NOT LISTENING state",
+        "SPI writes completed; visually confirm LCD STATIC TEST then NOT LISTENING",
     )
 
 

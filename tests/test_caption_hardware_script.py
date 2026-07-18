@@ -231,7 +231,26 @@ def test_failed_audio_capture_is_not_reported_as_success() -> None:
     assert "device unavailable" not in result.detail
 
 
-def test_lcd_check_renders_a_static_frame_then_exact_not_listening() -> None:
+def test_truncated_audio_capture_is_a_failure_without_rms_success() -> None:
+    module = load_script()
+    one_nonzero_sample = (1000).to_bytes(2, byteorder="little", signed=True)
+
+    def runner(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(command, 0, stdout=one_nonzero_sample, stderr=b"")
+
+    result = module.check_audio(
+        settings(),
+        capture_seconds=3,
+        command_runner=runner,
+        executable_finder=lambda _name: "/usr/bin/arecord",
+    )
+
+    assert result.status == "FAIL"
+    assert "1 of 72000 samples" in result.detail
+    assert "RMS" not in result.detail
+
+
+def test_lcd_check_warns_that_spi_writes_need_visual_confirmation() -> None:
     module = load_script()
     events: list[object] = []
 
@@ -259,7 +278,10 @@ def test_lcd_check_renders_a_static_frame_then_exact_not_listening() -> None:
         sleeper=lambda seconds: events.append(("sleep", seconds)),
     )
 
-    assert result.status == "PASS"
+    assert result.status == "WARN"
+    assert result.detail == (
+        "SPI writes completed; visually confirm LCD STATIC TEST then NOT LISTENING"
+    )
     rendered = [event[1] for event in events if isinstance(event, tuple) and event[0] == "render"]
     assert rendered[0].status == "listening"
     assert rendered[0].finalized == ("LCD STATIC TEST",)
@@ -350,3 +372,35 @@ def test_documentation_preserves_friday_serial_path_and_exact_r4_setup() -> None
     assert "NOT LISTENING" in guide
     assert "8001" in guide
     assert "rollback" in guide.lower()
+
+
+def test_guide_distinguishes_local_non_persistence_from_openai_data_controls() -> None:
+    guide = (ROOT / "docs" / "r4-speech-captions.md").read_text(encoding="utf-8")
+    prose = " ".join(guide.split())
+
+    assert "does not persist audio or transcripts locally" in prose
+    assert "audio is sent to OpenAI" in prose
+    assert "`/v1/realtime`" in prose
+    assert "no application-state retention" in prose
+    assert "abuse-monitoring logs" in prose
+    assert "up to 30 days" in prose
+    assert "not used to train OpenAI models by default" in prose
+    assert "approved" in prose
+    assert "Zero Data Retention" in prose
+    assert (
+        "https://developers.openai.com/api/docs/guides/your-data#default-usage-policies-by-endpoint"
+    ) in guide
+
+
+def test_blank_key_guide_uses_disabled_ui_and_direct_localhost_put() -> None:
+    guide = (ROOT / "docs" / "r4-speech-captions.md").read_text(encoding="utf-8")
+
+    assert "control is disabled" in guide
+    assert "Caption listening is unavailable on this R4." in guide
+    assert "curl" in guide
+    assert "-X PUT" in guide
+    assert "http://127.0.0.1:8001/api/captions/listening" in guide
+    assert """-d '{"enabled":true}'""" in guide
+    assert "HTTP 503" in guide
+    assert "OPENAI_API_KEY" in guide
+    assert "Turning listening on is rejected" not in guide

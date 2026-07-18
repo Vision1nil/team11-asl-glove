@@ -17,9 +17,20 @@ USB microphone -> R4 -> OpenAI transcription
                          +-> 320x240 ST7789 LCD
 ```
 
-The caption path never substitutes generated sensor data for the ESP32. It
-does not save audio or caption history. The browser receives caption state from
-the R4 and never receives the OpenAI credential.
+The caption path never substitutes generated sensor data for the ESP32. This
+application does not persist audio or transcripts locally; caption state exists
+only in R4 memory for the active process. The browser receives caption state
+from the R4 and never receives the OpenAI credential.
+
+This is still a cloud transcription path. When listening, audio is sent to OpenAI.
+OpenAI's current data-controls table lists `/v1/realtime`. For this endpoint,
+data is not used to train OpenAI models by default. There is no application-state retention.
+However, default abuse-monitoring logs may include customer content and be
+retained for up to 30 days. The endpoint is eligible for Zero Data Retention,
+but only organizations approved by OpenAI for retention controls can configure
+ZDR for an eligible project. Review the current
+[OpenAI API data-controls and endpoint-retention table](https://developers.openai.com/api/docs/guides/your-data#default-usage-policies-by-endpoint)
+before using the microphone with sensitive speech.
 
 ## Known hardware identifiers
 
@@ -261,7 +272,7 @@ exit code `2` and `SKIP` when real R4 hardware checks were not run. On the R4,
 each line is explicitly labeled:
 
 - `PASS`: the real check completed;
-- `WARN`: the observation is real but does not prove the complete path;
+- `WARN`: the observation is real but needs another check or human confirmation;
 - `FAIL`: the requested hardware or configuration check failed;
 - `SKIP`: the real hardware check was not run.
 
@@ -305,9 +316,19 @@ Watch the real LCD during:
   --lcd-hold-seconds 3
 ```
 
-It must first show the static `LCD STATIC TEST` frame and then the exact
-`NOT LISTENING` state. A software-rendered image or test double is not accepted
-as an R4 hardware result.
+Successful ST7789 calls prove only that the driver accepted both SPI writes.
+The display is write-only, so software cannot read visible pixels back or prove
+the panel, backlight, and wiring are working. The command therefore always
+reports:
+
+```text
+WARN LCD: SPI writes completed; visually confirm LCD STATIC TEST then NOT LISTENING
+```
+
+A person must see the static `LCD STATIC TEST` frame followed by the exact
+`NOT LISTENING` state before recording the LCD check as accepted. A
+software-rendered image, successful SPI call, or test double is not visual
+confirmation.
 
 After individual troubleshooting, run all checks:
 
@@ -343,10 +364,31 @@ Open <http://127.0.0.1:8001/captions>. With the key still blank:
 
 1. The page loads and shows that listening is off.
 2. The LCD and mirror show `NOT LISTENING`.
-3. Turning listening on is rejected with a safe message that names
-   `OPENAI_API_KEY`.
+3. The listening control is disabled and the page says
+   `Caption listening is unavailable on this R4.`
 4. The dashboard remains available.
-5. No credential value appears in the response or browser.
+
+The disabled control cannot issue a start request. From a second R4 shell, send
+the explicit localhost request instead:
+
+```bash
+curl --silent --show-error --include \
+  -X PUT \
+  -H 'Content-Type: application/json' \
+  -d '{"enabled":true}' \
+  http://127.0.0.1:8001/api/captions/listening
+```
+
+Require HTTP 503 and a sanitized body whose message names only the missing
+setting:
+
+```text
+HTTP/1.1 503 Service Unavailable
+...
+{"detail":{"code":"caption_api_key_missing","message":"OPENAI_API_KEY is required to start caption listening on this R4."}}
+```
+
+No credential value may appear in the response, browser, or server log.
 
 This proves safe missing-key behavior only. It is not transcription success.
 
@@ -448,9 +490,11 @@ was created with `--system-site-packages` and installed with `.[r4]`. Leave
 
 ### The caption page loads but listening will not start
 
-If `OPENAI_API_KEY` is blank, that rejection is expected and safe. Otherwise,
-restart the candidate after editing `.env`, verify Wi-Fi/DNS, and inspect only
-sanitized application errors. Never paste the key into the browser console.
+If `OPENAI_API_KEY` is blank, the disabled UI control and unavailable message
+are expected. Use the documented localhost `curl` request to verify the
+sanitized HTTP 503. Otherwise, restart the candidate after editing `.env`,
+verify Wi-Fi/DNS, and inspect only sanitized application errors. Never paste
+the key into the browser console.
 
 ### Captions work but the flex dashboard disconnects
 
