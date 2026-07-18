@@ -127,3 +127,202 @@ def test_env_file_parser_handles_comments_quotes_and_blank_values(tmp_path: Path
         "SERIAL_PORT": "/dev/serial/by-id/example",
         "FLEX_PIN_THUMB": "",
     }
+
+
+def test_caption_hardware_is_opt_in_with_safe_streaming_defaults() -> None:
+    settings = Settings.from_mapping(ROOT_VALUES)
+
+    assert settings.caption_service_enabled is False
+    assert settings.openai_api_key is None
+    assert settings.caption_model == "gpt-realtime-whisper"
+    assert settings.caption_delay == "low"
+    assert settings.audio_device == "default"
+    assert settings.audio_sample_rate == 24_000
+    assert settings.audio_chunk_ms == 20
+    assert settings.audio_rms_threshold == 500.0
+    assert settings.audio_silence_ms == 700
+    assert settings.audio_soft_commit_ms == 4_000
+    assert settings.audio_max_utterance_ms == 10_000
+    assert settings.lcd_enabled is False
+    assert settings.lcd_cs_pin == "CE0"
+    assert settings.lcd_dc_pin == "D25"
+    assert settings.lcd_reset_pin == "D24"
+    assert settings.lcd_backlight_pin is None
+    assert settings.lcd_rotation == 90
+    assert settings.lcd_baudrate == 24_000_000
+
+
+def test_api_key_is_optional_at_startup_but_required_when_listening_starts() -> None:
+    settings = Settings.from_mapping(ROOT_VALUES | {"OPENAI_API_KEY": ""})
+
+    with pytest.raises(SettingsError, match="OPENAI_API_KEY"):
+        settings.require_caption_api_key()
+
+    configured = Settings.from_mapping(ROOT_VALUES | {"OPENAI_API_KEY": "sk-test-do-not-log-this"})
+
+    assert configured.require_caption_api_key() == "sk-test-do-not-log-this"
+
+
+def test_api_key_is_excluded_from_setting_representations_and_validation_errors() -> None:
+    api_key = "sk-test-private-value"
+    settings = Settings.from_mapping(ROOT_VALUES | {"OPENAI_API_KEY": api_key})
+
+    assert api_key not in repr(settings)
+
+    with pytest.raises(SettingsError) as captured:
+        Settings.from_mapping(ROOT_VALUES | {"OPENAI_API_KEY": api_key, "CAPTION_DELAY": "instant"})
+
+    assert api_key not in str(captured.value)
+
+
+@pytest.mark.parametrize("delay", ["minimal", "low", "medium", "high", "xhigh"])
+def test_supported_caption_delays_are_accepted(delay: str) -> None:
+    settings = Settings.from_mapping(ROOT_VALUES | {"CAPTION_DELAY": delay})
+
+    assert settings.caption_delay == delay
+
+
+def test_unknown_caption_delay_is_rejected() -> None:
+    with pytest.raises(SettingsError, match="CAPTION_DELAY"):
+        Settings.from_mapping(ROOT_VALUES | {"CAPTION_DELAY": "instant"})
+
+
+def test_caption_service_and_lcd_boolean_settings_are_parsed() -> None:
+    settings = Settings.from_mapping(
+        ROOT_VALUES | {"CAPTION_SERVICE_ENABLED": "yes", "LCD_ENABLED": "ON"}
+    )
+
+    assert settings.caption_service_enabled is True
+    assert settings.lcd_enabled is True
+
+    with pytest.raises(SettingsError, match="CAPTION_SERVICE_ENABLED"):
+        Settings.from_mapping(ROOT_VALUES | {"CAPTION_SERVICE_ENABLED": "sometimes"})
+
+
+def test_caption_model_audio_device_and_fixed_sample_rate_are_parsed() -> None:
+    settings = Settings.from_mapping(
+        ROOT_VALUES
+        | {
+            "CAPTION_MODEL": "future-transcription-model",
+            "AUDIO_DEVICE": "plughw:CARD=USB,DEV=0",
+            "AUDIO_SAMPLE_RATE": "24000",
+        }
+    )
+
+    assert settings.caption_model == "future-transcription-model"
+    assert settings.audio_device == "plughw:CARD=USB,DEV=0"
+    assert settings.audio_sample_rate == 24_000
+
+    with pytest.raises(SettingsError, match=r"AUDIO_SAMPLE_RATE.*24000"):
+        Settings.from_mapping(ROOT_VALUES | {"AUDIO_SAMPLE_RATE": "48000"})
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "AUDIO_CHUNK_MS",
+        "AUDIO_SILENCE_MS",
+        "AUDIO_SOFT_COMMIT_MS",
+        "AUDIO_MAX_UTTERANCE_MS",
+    ],
+)
+@pytest.mark.parametrize("value", ["0", "-1", "not-a-number"])
+def test_audio_timing_settings_must_be_positive(name: str, value: str) -> None:
+    with pytest.raises(SettingsError, match=rf"{name}.*positive integer"):
+        Settings.from_mapping(ROOT_VALUES | {name: value})
+
+
+@pytest.mark.parametrize("value", ["-0.1", "nan", "inf", "not-a-number"])
+def test_audio_rms_threshold_must_be_non_negative(value: str) -> None:
+    with pytest.raises(SettingsError, match=r"AUDIO_RMS_THRESHOLD.*non-negative"):
+        Settings.from_mapping(ROOT_VALUES | {"AUDIO_RMS_THRESHOLD": value})
+
+
+def test_lcd_symbolic_pins_optional_backlight_rotation_and_baudrate_are_parsed() -> None:
+    settings = Settings.from_mapping(
+        ROOT_VALUES
+        | {
+            "LCD_CS_PIN": "CE1",
+            "LCD_DC_PIN": "D23",
+            "LCD_RESET_PIN": "D22",
+            "LCD_BACKLIGHT_PIN": "D18",
+            "LCD_ROTATION": "270",
+            "LCD_BAUDRATE": "12000000",
+        }
+    )
+
+    assert settings.lcd_cs_pin == "CE1"
+    assert settings.lcd_dc_pin == "D23"
+    assert settings.lcd_reset_pin == "D22"
+    assert settings.lcd_backlight_pin == "D18"
+    assert settings.lcd_rotation == 270
+    assert settings.lcd_baudrate == 12_000_000
+
+    blank_backlight = Settings.from_mapping(ROOT_VALUES | {"LCD_BACKLIGHT_PIN": "  "})
+    assert blank_backlight.lcd_backlight_pin is None
+
+
+@pytest.mark.parametrize("rotation", ["90", "270"])
+def test_lcd_rotation_accepts_landscape_turns(rotation: str) -> None:
+    settings = Settings.from_mapping(ROOT_VALUES | {"LCD_ROTATION": rotation})
+
+    assert settings.lcd_rotation == int(rotation)
+
+
+@pytest.mark.parametrize("rotation", ["-90", "0", "45", "180", "360"])
+def test_lcd_rotation_is_limited_to_landscape_turns(rotation: str) -> None:
+    with pytest.raises(SettingsError, match="LCD_ROTATION"):
+        Settings.from_mapping(ROOT_VALUES | {"LCD_ROTATION": rotation})
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("AUDIO_CHUNK_MS", "30"),
+        ("AUDIO_SILENCE_MS", "710"),
+        ("AUDIO_SOFT_COMMIT_MS", "4010"),
+        ("AUDIO_MAX_UTTERANCE_MS", "10010"),
+    ],
+)
+def test_audio_timing_settings_must_align_to_complete_chunks(name: str, value: str) -> None:
+    with pytest.raises(SettingsError, match=rf"{name}.*multiple.*AUDIO_CHUNK_MS"):
+        Settings.from_mapping(ROOT_VALUES | {name: value})
+
+
+def test_audio_timing_relationships_are_validated_before_listening() -> None:
+    with pytest.raises(SettingsError, match=r"AUDIO_SILENCE_MS.*at least 200"):
+        Settings.from_mapping(ROOT_VALUES | {"AUDIO_SILENCE_MS": "160"})
+
+    with pytest.raises(SettingsError, match=r"AUDIO_MAX_UTTERANCE_MS.*at least 160"):
+        Settings.from_mapping(ROOT_VALUES | {"AUDIO_MAX_UTTERANCE_MS": "120"})
+
+    with pytest.raises(
+        SettingsError,
+        match=r"AUDIO_SOFT_COMMIT_MS.*not exceed AUDIO_MAX_UTTERANCE_MS",
+    ):
+        Settings.from_mapping(
+            ROOT_VALUES
+            | {
+                "AUDIO_SOFT_COMMIT_MS": "5000",
+                "AUDIO_MAX_UTTERANCE_MS": "4000",
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("LCD_CS_PIN", "8"),
+        ("LCD_DC_PIN", "GPIO 25"),
+        ("LCD_RESET_PIN", "D-24"),
+        ("LCD_BACKLIGHT_PIN", "18"),
+    ],
+)
+def test_lcd_pins_use_board_symbol_names(name: str, value: str) -> None:
+    with pytest.raises(SettingsError, match=rf"{name}.*symbolic"):
+        Settings.from_mapping(ROOT_VALUES | {name: value})
+
+
+def test_lcd_baudrate_must_be_positive() -> None:
+    with pytest.raises(SettingsError, match=r"LCD_BAUDRATE.*positive integer"):
+        Settings.from_mapping(ROOT_VALUES | {"LCD_BAUDRATE": "0"})

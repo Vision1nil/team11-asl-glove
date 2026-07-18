@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any, Protocol
 
+from asl_glove.captions import default_caption_dashboard_state
 from asl_glove.packet_feed import PacketFeed
 from asl_glove.protocol import SensorPacket
 from asl_glove.sources import SourceSnapshot
@@ -16,7 +17,7 @@ DashboardState = dict[str, Any]
 LOGGER = logging.getLogger(__name__)
 SOURCE_STATE_KEYS = ("source", "transport", "packet")
 OPERATIONAL_STATE_KEYS = frozenset(
-    ("calibration", "collection", "dataset", "model", "prediction", "workflow")
+    ("calibration", "captions", "collection", "dataset", "model", "prediction", "workflow")
 )
 
 
@@ -102,6 +103,7 @@ def default_dashboard_state() -> DashboardState:
             "message": "Ready",
             "error_code": None,
         },
+        "captions": default_caption_dashboard_state(),
     }
 
 

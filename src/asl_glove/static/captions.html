@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light" />
+    <title>Team 11 / Speech Caption Desk</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script src="/static/captions.js" defer></script>
+  </head>
+  <body class="workflow-page caption-page">
+    <a class="skip-link" href="#main-content">Skip to speech captions</a>
+    <header class="masthead workflow-masthead">
+      <div class="identity-block">
+        <p class="eyebrow">TEAM 11 · R4 SPEECH MIRROR</p>
+        <h1>Speech captions</h1>
+      </div>
+      <nav class="workflow-nav" id="workflow-nav" aria-label="Primary">
+        <a href="/">Signal</a>
+        <a href="/train">Train</a>
+        <a href="/predict">Predict</a>
+        <a href="/captions" aria-current="page">Captions</a>
+      </nav>
+      <div class="connection-block workflow-connection" aria-live="polite">
+        <span class="status-marker" id="caption-link-marker" data-state="offline"></span>
+        <div>
+          <strong id="caption-link-status">Connecting to R4</strong>
+          <span id="caption-link-detail">DASHBOARD / WAITING</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="caption-shell" id="main-content">
+      <section class="caption-stage" aria-labelledby="caption-stage-title">
+        <header class="caption-heading">
+          <div>
+            <p class="section-index">01 / LIVE MIRROR</p>
+            <h2 id="caption-stage-title">What the LCD is showing</h2>
+          </div>
+          <p class="caption-ephemeral-note">Ephemeral · cleared when listening stops</p>
+        </header>
+
+        <div
+          class="caption-transcript"
+          id="caption-transcript"
+          aria-live="polite"
+          aria-atomic="false"
+          aria-relevant="additions text"
+        >
+          <p class="caption-off-message" id="caption-off-message">NOT LISTENING</p>
+          <div class="caption-finalized" id="caption-finalized" aria-label="Finalized captions"></div>
+          <p class="caption-partial" id="caption-partial" aria-label="Words still being transcribed"></p>
+        </div>
+      </section>
+
+      <aside class="caption-control-rail" aria-label="Speech caption controls and status">
+        <section class="caption-control-panel">
+          <p class="section-index">02 / MICROPHONE</p>
+          <div class="caption-state-readout">
+            <span>Current state</span>
+            <strong id="caption-status" aria-live="polite" aria-atomic="true">NOT LISTENING</strong>
+          </div>
+          <button
+            class="button-primary caption-listening-control"
+            id="caption-listening-control"
+            type="button"
+            aria-pressed="false"
+            disabled
+          >
+            Start listening
+          </button>
+          <p class="caption-availability" id="caption-availability">
+            Waiting for caption service state from the R4.
+          </p>
+        </section>
+
+        <section class="caption-path-panel" aria-labelledby="caption-path-title">
+          <p class="section-index">SIGNAL PATH</p>
+          <h2 id="caption-path-title">One source, two mirrors</h2>
+          <ol class="caption-path">
+            <li><span>Input</span><strong>R4 USB microphone</strong></li>
+            <li><span>Speech</span><strong>OpenAI transcription</strong></li>
+            <li><span>Output</span><strong>LCD + dashboard</strong></li>
+          </ol>
+        </section>
+
+        <section class="caption-error-panel" aria-labelledby="caption-errors-title">
+          <p class="section-index">SERVICE STATUS</p>
+          <h2 id="caption-errors-title">Operational notes</h2>
+          <p id="caption-api-error" class="error-copy" role="alert" aria-live="assertive" hidden></p>
+          <p
+            id="caption-display-error"
+            class="caption-display-error"
+            role="status"
+            aria-live="polite"
+            hidden
+          ></p>
+          <p class="panel-detail caption-no-error">No API or LCD errors reported.</p>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="page-footer">
+      <span>R4 LOCAL INSTRUMENT</span>
+      <span>Audio is captured by the R4, never by this browser</span>
+    </footer>
+  </body>
+</html>
