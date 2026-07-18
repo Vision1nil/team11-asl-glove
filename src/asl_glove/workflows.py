@@ -33,9 +33,13 @@ from asl_glove.lean import ALLOWED_LABELS
 from asl_glove.model_artifacts import (
     ModelActivationGate,
     ModelArtifactError,
+    ModelCatalog,
     ModelStatus,
+    activate_model,
     inspect_current_model,
+    list_models,
     load_current_model,
+    load_current_registry_model,
     publish_model,
 )
 from asl_glove.modeling import (
@@ -124,6 +128,7 @@ class WorkflowCoordinator:
             self._catalog,
             LEAN_FULL_RANGE_ADC_PROFILE,
         )
+        self._model_catalog = ModelCatalog(models=())
 
     async def initialize(self) -> None:
         if self._dataset_root is not None:
@@ -289,6 +294,92 @@ class WorkflowCoordinator:
             "message": status.message,
             "metrics": _metrics_payload(status),
         }
+
+    def models_payload(self) -> dict[str, object]:
+        if self._dataset_root is None:
+            raise WorkflowError(
+                "dataset_registry_unavailable",
+                "Saved model management requires named datasets",
+            )
+        catalog = list_models(
+            self._model_root,
+            self._dataset_root,
+            self._data_root,
+            LEAN_FULL_RANGE_ADC_PROFILE,
+        )
+        self._model_catalog = catalog
+        return {
+            "active_model_id": next(
+                (item.model_id for item in catalog.models if item.active),
+                None,
+            ),
+            "models": [
+                {
+                    "model_id": item.model_id,
+                    "created_at": item.created_at,
+                    "active": item.active,
+                    "status": item.status,
+                    "code": item.code,
+                    "message": item.message,
+                    "activation_allowed": item.activation_allowed,
+                    "dataset_id": item.dataset_id,
+                    "dataset_revision_id": item.dataset_revision_id,
+                    "counts": (
+                        dict(zip(ALLOWED_LABELS, item.dataset_counts, strict=True))
+                        if item.dataset_counts is not None
+                        else None
+                    ),
+                    "metrics": (
+                        _metrics_payload(
+                            ModelStatus(
+                                status=item.status,
+                                code=item.code,
+                                message=item.message,
+                                model_id=item.model_id,
+                                stale=item.status == "stale",
+                                metrics=item.metrics,
+                            )
+                        )
+                        if item.metrics is not None
+                        else None
+                    ),
+                }
+                for item in catalog.models
+            ],
+        }
+
+    async def activate_saved_model(self, model_id: object) -> dict[str, object]:
+        if not isinstance(model_id, str):
+            raise WorkflowError("invalid_model_id", "Model ID must be text")
+        async with self._guard:
+            self._ensure_open()
+            if self._active_task is not None:
+                raise self._busy_error()
+            if self._dataset_root is None:
+                raise WorkflowError(
+                    "dataset_registry_unavailable",
+                    "Saved model management requires named datasets",
+                )
+            try:
+                entry = await asyncio.to_thread(
+                    activate_model,
+                    self._model_root,
+                    model_id,
+                    self._dataset_root,
+                    self._data_root,
+                    LEAN_FULL_RANGE_ADC_PROFILE,
+                )
+            except ModelArtifactError as exc:
+                code = "saved_model_not_found" if exc.code == "model_missing" else exc.code
+                raise WorkflowError(code, str(exc)) from exc
+            await self._refresh_catalog_locked()
+            return {
+                "model_id": entry.model_id,
+                "active": True,
+                "status": entry.status,
+                "dataset_id": entry.dataset_id,
+                "dataset_revision_id": entry.dataset_revision_id,
+            }
 
     async def create_session(self) -> str:
         async with self._guard:
@@ -557,12 +648,21 @@ class WorkflowCoordinator:
         await self.hub.patch_sections(
             workflow={"phase": "classifying", "message": "Classifying gesture"}
         )
-        loaded = await asyncio.to_thread(
-            load_current_model,
-            self._model_root,
-            catalog,
-            LEAN_FULL_RANGE_ADC_PROFILE,
-        )
+        if self._dataset_root is None:
+            loaded = await asyncio.to_thread(
+                load_current_model,
+                self._model_root,
+                catalog,
+                LEAN_FULL_RANGE_ADC_PROFILE,
+            )
+        else:
+            loaded = await asyncio.to_thread(
+                load_current_registry_model,
+                self._model_root,
+                self._dataset_root,
+                self._data_root,
+                LEAN_FULL_RANGE_ADC_PROFILE,
+            )
         prediction = await asyncio.to_thread(
             predict_window,
             loaded.model,
@@ -594,12 +694,43 @@ class WorkflowCoordinator:
                 self._active_dataset.revision.recording_ids,
                 LEAN_FULL_RANGE_ADC_PROFILE,
             )
-        self._model_status = await asyncio.to_thread(
-            inspect_current_model,
-            self._model_root,
-            self._catalog,
-            LEAN_FULL_RANGE_ADC_PROFILE,
-        )
+        if self._dataset_root is None:
+            self._model_status = await asyncio.to_thread(
+                inspect_current_model,
+                self._model_root,
+                self._catalog,
+                LEAN_FULL_RANGE_ADC_PROFILE,
+            )
+        else:
+            self._model_catalog = await asyncio.to_thread(
+                list_models,
+                self._model_root,
+                self._dataset_root,
+                self._data_root,
+                LEAN_FULL_RANGE_ADC_PROFILE,
+            )
+            active = next(
+                (item for item in self._model_catalog.models if item.active),
+                None,
+            )
+            if active is None:
+                self._model_status = ModelStatus(
+                    status="missing",
+                    code="model_missing",
+                    message="No trained model is active",
+                    model_id=None,
+                    stale=False,
+                    metrics=None,
+                )
+            else:
+                self._model_status = ModelStatus(
+                    status=active.status,
+                    code=active.code,
+                    message=active.message,
+                    model_id=active.model_id,
+                    stale=active.status == "stale",
+                    metrics=active.metrics,
+                )
         await self.hub.patch_sections(
             dataset=self.dataset_payload(),
             model=self.model_payload(),

@@ -3,8 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from legacy_runtime_fixtures import build_legacy_runtime
 
 from asl_glove.capture import CaptureProgress, CaptureSample, CaptureWindow
+from asl_glove.dataset_migration import migrate_legacy_runtime
 from asl_glove.hub import SensorHub
 from asl_glove.lean import REQUIRED_SAMPLES
 from asl_glove.protocol import SensorPacket
@@ -187,4 +189,59 @@ def test_dataset_requests_are_strict_and_missing_activation_is_404(
 
     assert blank.status_code == 422
     assert extra.status_code == 422
+    assert missing.status_code == 404
+
+
+def test_saved_model_catalog_and_prediction_survive_dataset_switch(
+    tmp_path: Path,
+) -> None:
+    runtime = build_legacy_runtime(tmp_path / "legacy")
+    dataset_root = runtime.root / "datasets"
+    migrate_legacy_runtime(
+        data_root=runtime.recording_root,
+        dataset_root=dataset_root,
+        model_root=runtime.model_root,
+        apply=True,
+    )
+    hub = SensorHub()
+    coordinator = WorkflowCoordinator(
+        hub=hub,
+        capture=FakeCapture(),
+        data_root=runtime.recording_root,
+        model_root=runtime.model_root,
+        dataset_root=dataset_root,
+    )
+    app = create_app(hub=hub, workflow=coordinator)
+
+    with TestClient(app) as client:
+        before = client.get("/api/models")
+        model_id = before.json()["models"][0]["model_id"]
+        fresh = client.post("/api/datasets", json={"display_name": "Fresh training"})
+        status = client.get("/api/model")
+        activate = client.put("/api/models/active", json={"model_id": model_id})
+        prediction = client.post("/api/captures/prediction")
+        assert client.portal is not None
+        client.portal.call(coordinator.wait_until_idle)
+        final_status = client.get("/api/status")
+
+    assert before.status_code == 200
+    assert before.json()["models"][0]["active"] is True
+    assert before.json()["models"][0]["activation_allowed"] is True
+    assert fresh.status_code == 201
+    assert status.json()["status"] == "ready"
+    assert activate.status_code == 200
+    assert activate.json()["model_id"] == model_id
+    assert prediction.status_code == 202
+    assert final_status.json()["workflow"]["status"] == "success"
+
+
+def test_missing_saved_model_activation_is_404(tmp_path: Path) -> None:
+    app, _ = workflow_app(tmp_path, managed=True)
+
+    with TestClient(app) as client:
+        missing = client.put(
+            "/api/models/active",
+            json={"model_id": "model-does-not-exist"},
+        )
+
     assert missing.status_code == 404

@@ -24,7 +24,11 @@ import sklearn
 from sklearn.ensemble import RandomForestClassifier
 
 from asl_glove.calibration import CalibrationProfile
-from asl_glove.dataset import DatasetCatalog
+from asl_glove.dataset import DatasetCatalog, scan_recording_ids
+from asl_glove.dataset_registry import (
+    DatasetRegistryError,
+    resolve_dataset_revision,
+)
 from asl_glove.features import FEATURE_NAMES, FEATURE_SCHEMA_VERSION
 from asl_glove.filesystem import atomic_publish_directory
 from asl_glove.lean import ALLOWED_LABELS
@@ -126,6 +130,27 @@ class ModelStatus:
     model_id: str | None
     stale: bool
     metrics: EvaluationMetrics | None
+
+
+@dataclass(frozen=True, slots=True)
+class ModelCatalogEntry:
+    model_id: str
+    created_at: str | None
+    active: bool
+    status: str
+    code: str
+    message: str
+    activation_allowed: bool
+    dataset_id: str | None
+    dataset_revision_id: str | None
+    dataset_counts: tuple[int, int, int] | None
+    recording_ids: tuple[str, ...] | None
+    metrics: EvaluationMetrics | None
+
+
+@dataclass(frozen=True, slots=True)
+class ModelCatalog:
+    models: tuple[ModelCatalogEntry, ...]
 
 
 def _runtime_contract() -> RuntimeContract:
@@ -664,6 +689,199 @@ def inspect_current_model(
     )
 
 
+def _active_model_id(root: Path, profile: CalibrationProfile) -> str | None:
+    try:
+        return _read_current_manifest(root, profile).model_id
+    except ModelArtifactError as exc:
+        if exc.code == "model_missing":
+            return None
+        raise
+
+
+def inspect_model(
+    root: str | Path,
+    model_id: str,
+    dataset_root: Path,
+    data_root: Path,
+    profile: CalibrationProfile,
+    *,
+    active_model_id: str | None = None,
+) -> ModelCatalogEntry:
+    root_path = _model_root(root, create=False)
+    safe_id = _validate_model_id(model_id)
+    directory = root_path / safe_id
+    if directory.is_symlink() or not directory.is_dir():
+        raise ModelArtifactError("model_missing", f"Unknown model: {safe_id}")
+    active = safe_id == active_model_id
+    try:
+        children = {child.name for child in directory.iterdir()}
+        if children != {"manifest.json", "model.joblib"}:
+            raise ModelArtifactError(
+                "model_incompatible",
+                "Model directory has unexpected or missing files",
+            )
+        manifest_bytes = _read_regular_file(directory / "manifest.json", "manifest.json")
+        manifest = _parse_manifest(
+            manifest_bytes,
+            safe_id,
+            profile.calibration_id,
+        )
+        revision = resolve_dataset_revision(
+            dataset_root,
+            manifest.dataset_recording_ids,
+            manifest.dataset_fingerprint,
+        )
+        catalog = scan_recording_ids(
+            data_root,
+            revision.revision.recording_ids,
+            profile,
+        )
+        _validate_dataset(manifest, catalog)
+        _read_model_bytes(root_path, manifest)
+    except (OSError, ModelArtifactError, DatasetRegistryError) as exc:
+        code = getattr(exc, "code", "model_incompatible")
+        return ModelCatalogEntry(
+            model_id=safe_id,
+            created_at=None,
+            active=active,
+            status="incompatible",
+            code=str(code),
+            message=str(exc),
+            activation_allowed=False,
+            dataset_id=None,
+            dataset_revision_id=None,
+            dataset_counts=None,
+            recording_ids=None,
+            metrics=None,
+        )
+    return ModelCatalogEntry(
+        model_id=safe_id,
+        created_at=manifest.created_at,
+        active=active,
+        status="ready",
+        code="model_ready",
+        message="Model is ready for prediction",
+        activation_allowed=True,
+        dataset_id=revision.metadata.dataset_id,
+        dataset_revision_id=revision.revision.revision_id,
+        dataset_counts=manifest.dataset_counts,
+        recording_ids=manifest.dataset_recording_ids,
+        metrics=manifest.metrics,
+    )
+
+
+def list_models(
+    root: str | Path,
+    dataset_root: Path,
+    data_root: Path,
+    profile: CalibrationProfile,
+) -> ModelCatalog:
+    root_path = _model_root(root, create=False)
+    if not root_path.exists():
+        return ModelCatalog(models=())
+    try:
+        active_id = _active_model_id(root_path, profile)
+    except ModelArtifactError:
+        active_id = None
+    models: list[ModelCatalogEntry] = []
+    for path in sorted(root_path.iterdir(), key=lambda item: item.name):
+        if path.name == "current.json" or path.name.startswith("."):
+            continue
+        if path.is_symlink() or not path.is_dir():
+            continue
+        try:
+            models.append(
+                inspect_model(
+                    root_path,
+                    path.name,
+                    dataset_root,
+                    data_root,
+                    profile,
+                    active_model_id=active_id,
+                )
+            )
+        except ModelArtifactError:
+            continue
+    return ModelCatalog(
+        models=tuple(
+            sorted(
+                models,
+                key=lambda item: (item.created_at or "", item.model_id),
+                reverse=True,
+            )
+        )
+    )
+
+
+def load_current_registry_model(
+    root: str | Path,
+    dataset_root: Path,
+    data_root: Path,
+    profile: CalibrationProfile,
+) -> LoadedModel:
+    root_path = _model_root(root, create=False)
+    manifest = _read_current_manifest(root_path, profile)
+    try:
+        revision = resolve_dataset_revision(
+            dataset_root,
+            manifest.dataset_recording_ids,
+            manifest.dataset_fingerprint,
+        )
+    except DatasetRegistryError as exc:
+        raise ModelArtifactError("model_stale", str(exc)) from exc
+    catalog = scan_recording_ids(data_root, revision.revision.recording_ids, profile)
+    return load_current_model(root_path, catalog, profile)
+
+
+def activate_model(
+    root: str | Path,
+    model_id: str,
+    dataset_root: Path,
+    data_root: Path,
+    profile: CalibrationProfile,
+) -> ModelCatalogEntry:
+    root_path = _model_root(root, create=False)
+    entry = inspect_model(
+        root_path,
+        model_id,
+        dataset_root,
+        data_root,
+        profile,
+    )
+    if not entry.activation_allowed or entry.recording_ids is None:
+        raise ModelArtifactError(entry.code, entry.message)
+    manifest_bytes = _read_regular_file(
+        root_path / entry.model_id / "manifest.json",
+        "manifest.json",
+    )
+    manifest = _parse_manifest(manifest_bytes, entry.model_id, profile.calibration_id)
+    catalog = scan_recording_ids(data_root, entry.recording_ids, profile)
+    _validate_dataset(manifest, catalog)
+    model_bytes = _read_model_bytes(root_path, manifest)
+    try:
+        candidate = joblib.load(io.BytesIO(model_bytes))
+    except Exception as exc:
+        raise ModelArtifactError(
+            "model_incompatible",
+            f"Could not load model artifact: {exc}",
+        ) from exc
+    _validate_loaded_estimator(candidate)
+    pointer = {
+        "artifact_schema_version": MODEL_ARTIFACT_SCHEMA_VERSION,
+        "model_id": entry.model_id,
+        "manifest_sha256": _sha256(manifest_bytes),
+    }
+    _atomic_replace_pointer(root_path, _json_bytes(pointer))
+    return inspect_model(
+        root_path,
+        entry.model_id,
+        dataset_root,
+        data_root,
+        profile,
+        active_model_id=entry.model_id,
+    )
+
+
 def _validate_training_result(result: TrainingResult) -> None:
     _validate_loaded_estimator(result.model)
     all_items = (*result.split.train, *result.split.holdout)
@@ -816,9 +1034,15 @@ __all__ = [
     "LoadedModel",
     "ModelActivationGate",
     "ModelArtifactError",
+    "ModelCatalog",
+    "ModelCatalogEntry",
     "ModelManifest",
     "ModelStatus",
+    "activate_model",
     "inspect_current_model",
+    "inspect_model",
+    "list_models",
     "load_current_model",
+    "load_current_registry_model",
     "publish_model",
 ]

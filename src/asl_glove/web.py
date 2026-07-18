@@ -41,6 +41,12 @@ class ActivateDatasetRequest(BaseModel):
     dataset_id: str
 
 
+class ActivateModelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    model_id: str
+
+
 def create_app(
     *,
     hub: SensorHub | None = None,
@@ -128,9 +134,10 @@ def create_app(
             "invalid_label",
             "invalid_dataset_id",
             "invalid_display_name",
+            "invalid_model_id",
         }:
             status_code = http_status.HTTP_422_UNPROCESSABLE_CONTENT
-        elif exc.code == "dataset_not_found":
+        elif exc.code in {"dataset_not_found", "saved_model_not_found"}:
             status_code = http_status.HTTP_404_NOT_FOUND
         else:
             status_code = http_status.HTTP_503_SERVICE_UNAVAILABLE
@@ -196,6 +203,20 @@ def create_app(
     @app.get("/api/model")
     async def model() -> dict[str, object]:
         return configured_workflow().model_payload()
+
+    @app.get("/api/models")
+    async def models() -> dict[str, object]:
+        try:
+            return configured_workflow().models_payload()
+        except WorkflowError as exc:
+            raise workflow_http_error(exc) from exc
+
+    @app.put("/api/models/active")
+    async def activate_saved_model(request: ActivateModelRequest) -> dict[str, object]:
+        try:
+            return await configured_workflow().activate_saved_model(request.model_id)
+        except WorkflowError as exc:
+            raise workflow_http_error(exc) from exc
 
     @app.post("/api/captures/prediction", status_code=http_status.HTTP_202_ACCEPTED)
     async def capture_prediction() -> dict[str, str]:

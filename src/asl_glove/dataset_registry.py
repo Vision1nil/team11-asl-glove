@@ -634,6 +634,56 @@ def load_dataset(root: Path, dataset_id: str) -> LoadedDataset:
     return LoadedDataset(metadata=state.metadata, revision=state.current)
 
 
+def load_dataset_revision(
+    root: Path,
+    dataset_id: str,
+    revision_id: str,
+) -> LoadedDataset:
+    root_path = _dataset_root(root, create=False)
+    safe_id = _validate_dataset_id(dataset_id)
+    state = _load_dataset_state(root_path, safe_id)
+    revision = next(
+        (item for item in state.revisions if item.revision_id == revision_id),
+        None,
+    )
+    if revision is None:
+        raise DatasetRegistryError(
+            "revision_not_found",
+            f"Unknown revision for {safe_id}: {revision_id}",
+        )
+    return LoadedDataset(metadata=state.metadata, revision=revision)
+
+
+def resolve_dataset_revision(
+    root: Path,
+    recording_ids: tuple[str, ...],
+    data_fingerprint: str,
+) -> LoadedDataset:
+    root_path = _dataset_root(root, create=False)
+    registry = list_datasets(root_path)
+    registry.require_clean()
+    matches: list[LoadedDataset] = []
+    for loaded in registry.datasets:
+        state = _load_dataset_state(root_path, loaded.metadata.dataset_id)
+        matches.extend(
+            LoadedDataset(metadata=state.metadata, revision=revision)
+            for revision in state.revisions
+            if revision.recording_ids == recording_ids
+            and revision.data_fingerprint == data_fingerprint
+        )
+    if not matches:
+        raise DatasetRegistryError(
+            "revision_not_found",
+            "No dataset revision matches the model provenance",
+        )
+    if len(matches) != 1:
+        raise DatasetRegistryError(
+            "ambiguous_revision",
+            "Multiple dataset revisions match the model provenance",
+        )
+    return matches[0]
+
+
 def load_active_dataset(root: Path) -> LoadedDataset:
     root_path = _dataset_root(root, create=False)
     pointer = _read_json_object(root_path / "active.json", "active_dataset_missing")
