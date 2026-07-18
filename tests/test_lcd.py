@@ -1,0 +1,582 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from PIL import Image, ImageChops
+
+from asl_glove.captions import CaptionDisplayView
+from asl_glove.lcd import (
+    FRAME_HEIGHT,
+    FRAME_WIDTH,
+    CaptionDisplayWorker,
+    CaptionFrameRenderer,
+    DisplayError,
+    NoopDisplaySink,
+    ST7789DisplaySink,
+    create_display_sink,
+)
+
+
+def view(
+    status: str,
+    *,
+    message: str = "",
+    finalized: tuple[str, ...] = (),
+    partial: str = "",
+) -> CaptionDisplayView:
+    return CaptionDisplayView(
+        status=status,  # type: ignore[arg-type]
+        message=message,
+        finalized=finalized,
+        partial=partial,
+    )
+
+
+@pytest.mark.parametrize(
+    ("caption_view", "heading"),
+    [
+        (view("not_listening"), "NOT LISTENING"),
+        (view("starting"), "STARTING..."),
+        (view("stopping"), "STOPPING..."),
+        (view("error", message="Check the microphone connection."), "ERROR"),
+        (view("listening", partial="hello"), "LISTENING"),
+    ],
+)
+def test_renderer_produces_rgb_320_by_240_frames_with_state_semantics(
+    caption_view: CaptionDisplayView,
+    heading: str,
+) -> None:
+    renderer = CaptionFrameRenderer()
+
+    frame = renderer.render(caption_view)
+    layout = renderer.layout(caption_view)
+
+    assert frame.mode == "RGB"
+    assert frame.size == (320, 240)
+    assert (FRAME_WIDTH, FRAME_HEIGHT) == (320, 240)
+    assert layout.heading == heading
+    assert all(
+        0 <= line.box[0] <= line.box[2] <= FRAME_WIDTH
+        and 0 <= line.box[1] <= line.box[3] <= FRAME_HEIGHT
+        for line in layout.lines
+    )
+
+
+def test_not_listening_heading_is_centered_on_the_frame() -> None:
+    renderer = CaptionFrameRenderer()
+
+    layout = renderer.layout(view("not_listening"))
+    line = layout.lines[0]
+
+    assert line.text == "NOT LISTENING"
+    assert abs(((line.box[0] + line.box[2]) / 2) - (FRAME_WIDTH / 2)) <= 1
+    assert abs(((line.box[1] + line.box[3]) / 2) - (FRAME_HEIGHT / 2)) <= 1
+
+
+def test_error_layout_keeps_an_actionable_message_inside_the_frame() -> None:
+    renderer = CaptionFrameRenderer()
+    message = "Reconnect the USB microphone, then use the dashboard switch to try listening again."
+
+    layout = renderer.layout(view("error", message=message))
+
+    assert layout.heading == "ERROR"
+    assert layout.message_lines
+    assert "Reconnect" in " ".join(line.text for line in layout.message_lines)
+    assert all(line.region == "message" for line in layout.message_lines)
+    assert all(line.box[2] <= FRAME_WIDTH - renderer.margin for line in layout.message_lines)
+
+
+def test_wrap_uses_measured_pixels_and_splits_a_single_overlong_word() -> None:
+    renderer = CaptionFrameRenderer()
+    narrow_width = renderer.measure_text("iiiiii") + 1
+
+    assert renderer.measure_text("WWWWWW") > narrow_width
+    assert renderer.wrap_text("iiiiii", max_width=narrow_width) == ("iiiiii",)
+
+    pieces = renderer.wrap_text("WWWWWW", max_width=narrow_width)
+
+    assert "".join(pieces) == "WWWWWW"
+    assert len(pieces) > 1
+    assert all(renderer.measure_text(piece) <= narrow_width for piece in pieces)
+
+
+def test_listening_layout_discards_oldest_complete_lines_and_keeps_newest() -> None:
+    renderer = CaptionFrameRenderer()
+    finalized = tuple(f"utterance {index:02d}" for index in range(40))
+
+    layout = renderer.layout(view("listening", finalized=finalized))
+    visible = " ".join(line.text for line in layout.finalized_lines)
+
+    assert "utterance 39" in visible
+    assert "utterance 00" not in visible
+    assert len(layout.finalized_lines) < len(finalized)
+    assert all(line.region == "finalized" for line in layout.finalized_lines)
+    assert all(renderer.finalized_region.contains(line.box) for line in layout.finalized_lines)
+
+
+def test_listening_layout_reserves_a_visually_separate_partial_region() -> None:
+    renderer = CaptionFrameRenderer()
+
+    layout = renderer.layout(
+        view(
+            "listening",
+            finalized=("This is finalized speech shown above.",),
+            partial="and this fragment is still changing",
+        )
+    )
+
+    assert layout.finalized_lines
+    assert layout.partial_lines
+    assert renderer.finalized_region.bottom < renderer.partial_region.top
+    assert all(renderer.finalized_region.contains(line.box) for line in layout.finalized_lines)
+    assert all(renderer.partial_region.contains(line.box) for line in layout.partial_lines)
+    assert all(line.region == "partial" for line in layout.partial_lines)
+
+
+def test_long_final_and_partial_text_never_overflows_any_frame_edge() -> None:
+    renderer = CaptionFrameRenderer()
+    long_word = "supercalifragilisticexpialidocious" * 20
+
+    layout = renderer.layout(
+        view(
+            "listening",
+            finalized=(long_word, long_word),
+            partial=long_word,
+        )
+    )
+
+    assert layout.finalized_lines
+    assert layout.partial_lines
+    assert all(
+        0 <= left <= right <= FRAME_WIDTH and 0 <= top <= bottom <= FRAME_HEIGHT
+        for left, top, right, bottom in (line.box for line in layout.lines)
+    )
+
+
+class ForbiddenImporter:
+    def __call__(self, name: str) -> Any:
+        raise AssertionError(f"hardware import attempted while disabled: {name}")
+
+
+def test_disabled_sink_does_not_import_hardware_modules() -> None:
+    sink = create_display_sink(enabled=False, module_importer=ForbiddenImporter())
+
+    assert isinstance(sink, NoopDisplaySink)
+    sink.show(Image.new("RGB", (320, 240)))
+    sink.close()
+
+
+@dataclass
+class FakeGPIO:
+    pin: object
+    direction: object | None = None
+    value: bool = False
+    deinit_calls: int = 0
+
+    def deinit(self) -> None:
+        self.deinit_calls += 1
+
+
+class FakeDigitalIO:
+    class Direction:
+        OUTPUT = object()
+
+    def __init__(self) -> None:
+        self.created: list[FakeGPIO] = []
+
+    def DigitalInOut(self, pin: object) -> FakeGPIO:
+        gpio = FakeGPIO(pin)
+        self.created.append(gpio)
+        return gpio
+
+
+class FakeSPI:
+    pass
+
+
+class FakeDriver:
+    def __init__(self, spi: object, **kwargs: object) -> None:
+        self.spi = spi
+        self.kwargs = kwargs
+        self.images: list[Image.Image] = []
+
+    def image(self, frame: Image.Image) -> None:
+        self.images.append(frame)
+
+
+class FakeST7789Module:
+    def __init__(self, failure: BaseException | None = None) -> None:
+        self.failure = failure
+        self.instances: list[FakeDriver] = []
+
+    def ST7789(self, spi: object, **kwargs: object) -> FakeDriver:
+        if self.failure is not None:
+            raise self.failure
+        driver = FakeDriver(spi, **kwargs)
+        self.instances.append(driver)
+        return driver
+
+
+def fake_hardware_modules(
+    *,
+    driver_failure: BaseException | None = None,
+) -> tuple[Callable[[str], object], SimpleNamespace, FakeDigitalIO, FakeST7789Module]:
+    spi = FakeSPI()
+    board = SimpleNamespace(
+        CE0=object(),
+        D25=object(),
+        D24=object(),
+        D18=object(),
+        SPI=lambda: spi,
+    )
+    digitalio = FakeDigitalIO()
+    st7789 = FakeST7789Module(driver_failure)
+    modules = {
+        "board": board,
+        "digitalio": digitalio,
+        "adafruit_rgb_display.st7789": st7789,
+    }
+    return modules.__getitem__, board, digitalio, st7789
+
+
+def test_enabled_factory_configures_real_native_panel_and_symbolic_gpio() -> None:
+    importer, board, digitalio, st7789 = fake_hardware_modules()
+
+    sink = create_display_sink(
+        enabled=True,
+        chip_select="CE0",
+        data_command="D25",
+        reset="D24",
+        backlight="D18",
+        rotation=90,
+        baudrate=24_000_000,
+        module_importer=importer,
+    )
+    frame = Image.new("RGB", (320, 240))
+    sink.show(frame)
+    sink.close()
+
+    assert isinstance(sink, ST7789DisplaySink)
+    assert len(st7789.instances) == 1
+    driver = st7789.instances[0]
+    assert driver.spi is board.SPI()
+    assert driver.kwargs == {
+        "cs": digitalio.created[0],
+        "dc": digitalio.created[1],
+        "rst": digitalio.created[2],
+        "width": 240,
+        "height": 320,
+        "rotation": 90,
+        "baudrate": 24_000_000,
+    }
+    assert driver.images == [frame]
+    assert digitalio.created[3].direction is digitalio.Direction.OUTPUT
+    assert digitalio.created[3].value is False
+    assert all(gpio.deinit_calls == 1 for gpio in digitalio.created)
+
+
+@pytest.mark.parametrize("rotation", [-90, 45, 360, True])
+def test_enabled_factory_rejects_invalid_rotation_without_hardware_import(
+    rotation: int,
+) -> None:
+    with pytest.raises(DisplayError, match="rotation"):
+        create_display_sink(
+            enabled=True,
+            rotation=rotation,
+            module_importer=ForbiddenImporter(),
+        )
+
+
+def test_enabled_factory_does_not_silently_replace_a_missing_pin() -> None:
+    importer, _, digitalio, _ = fake_hardware_modules()
+
+    with pytest.raises(DisplayError, match="UNKNOWN"):
+        create_display_sink(
+            enabled=True,
+            chip_select="UNKNOWN",
+            module_importer=importer,
+        )
+
+    assert digitalio.created == []
+
+
+def test_enabled_factory_sanitizes_import_failures() -> None:
+    def unavailable(name: str) -> object:
+        raise ImportError(f"{name}: /private/path/secret")
+
+    with pytest.raises(DisplayError) as caught:
+        create_display_sink(enabled=True, module_importer=unavailable)
+
+    assert "R4 display dependencies" in str(caught.value)
+    assert "secret" not in str(caught.value)
+    assert "/private" not in str(caught.value)
+
+
+def test_enabled_factory_sanitizes_unexpected_module_loader_failures() -> None:
+    def broken_loader(name: str) -> object:
+        raise RuntimeError(f"{name}: token=private-value")
+
+    with pytest.raises(DisplayError) as caught:
+        create_display_sink(enabled=True, module_importer=broken_loader)
+
+    assert "R4 display dependencies" in str(caught.value)
+    assert "private-value" not in str(caught.value)
+
+
+def test_enabled_factory_cleans_partial_gpio_after_sanitized_init_failure() -> None:
+    importer, _, digitalio, _ = fake_hardware_modules(
+        driver_failure=RuntimeError("token=private-value")
+    )
+
+    with pytest.raises(DisplayError) as caught:
+        create_display_sink(enabled=True, module_importer=importer)
+
+    assert "initialization failed" in str(caught.value)
+    assert "private-value" not in str(caught.value)
+    assert len(digitalio.created) == 3
+    assert all(gpio.deinit_calls == 1 for gpio in digitalio.created)
+
+
+class LabelRenderer:
+    def render(self, caption_view: CaptionDisplayView) -> Image.Image:
+        frame = Image.new("RGB", (320, 240))
+        frame.info["label"] = (
+            caption_view.status,
+            caption_view.message,
+            caption_view.finalized,
+            caption_view.partial,
+        )
+        return frame
+
+
+class RecordingSink:
+    def __init__(self, *, show_failures: int = 0, close_failure: bool = False) -> None:
+        self.frames: list[Image.Image] = []
+        self.show_failures = show_failures
+        self.close_failure = close_failure
+        self.close_calls = 0
+
+    def show(self, frame: Image.Image) -> None:
+        if self.show_failures:
+            self.show_failures -= 1
+            raise RuntimeError("lcd-secret=/dev/private")
+        self.frames.append(frame)
+
+    def close(self) -> None:
+        self.close_calls += 1
+        if self.close_failure:
+            raise RuntimeError("gpio-secret")
+
+
+class UnsafeDisplayErrorSink(RecordingSink):
+    def show(self, frame: Image.Image) -> None:
+        del frame
+        raise DisplayError("api-key=private-value")
+
+
+async def immediate_to_thread(function: Callable[..., object], *args: object) -> object:
+    return function(*args)
+
+
+@pytest.mark.anyio
+async def test_worker_semantically_deduplicates_identical_views() -> None:
+    sink = RecordingSink()
+    worker = CaptionDisplayWorker(
+        sink,
+        renderer=LabelRenderer(),
+        to_thread=immediate_to_thread,
+    )
+    caption_view = view("listening", partial="same")
+    await worker.start()
+
+    await worker.submit(caption_view)
+    await worker.wait_idle()
+    await worker.submit(caption_view)
+    await worker.wait_idle()
+
+    assert [frame.info["label"] for frame in sink.frames] == [("listening", "", (), "same")]
+    await worker.close()
+
+
+class GatedFirstThreadCall:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls = 0
+
+    async def __call__(self, function: Callable[..., object], *args: object) -> object:
+        self.calls += 1
+        if self.calls == 1:
+            self.started.set()
+            await self.release.wait()
+        return function(*args)
+
+
+@pytest.mark.anyio
+async def test_worker_queue_of_one_coalesces_rapid_updates_to_the_latest_value() -> None:
+    sink = RecordingSink()
+    gate = GatedFirstThreadCall()
+    worker = CaptionDisplayWorker(sink, renderer=LabelRenderer(), to_thread=gate)
+    await worker.start()
+
+    await worker.submit(view("listening", partial="one"))
+    await gate.started.wait()
+    await worker.submit(view("listening", partial="two"))
+    await worker.submit(view("listening", partial="three"))
+    gate.release.set()
+    await worker.wait_idle()
+
+    assert [frame.info["label"][3] for frame in sink.frames] == ["one", "three"]
+    await worker.close()
+
+
+class ManualClock:
+    def __init__(self) -> None:
+        self.now = 10.0
+        self.sleep_calls: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, delay: float) -> None:
+        self.sleep_calls.append(delay)
+        self.now += delay
+        await asyncio.sleep(0)
+
+
+@pytest.mark.anyio
+async def test_worker_caps_partial_only_redraws_at_four_hertz() -> None:
+    sink = RecordingSink()
+    clock = ManualClock()
+    worker = CaptionDisplayWorker(
+        sink,
+        renderer=LabelRenderer(),
+        monotonic=clock,
+        sleep=clock.sleep,
+        to_thread=immediate_to_thread,
+        partial_redraw_interval=0.25,
+    )
+    await worker.start()
+    await worker.submit(view("listening", partial="first"))
+    await worker.wait_idle()
+
+    await worker.submit(view("listening", partial="second"))
+    await worker.wait_idle()
+
+    assert clock.sleep_calls == [pytest.approx(0.25)]
+    assert [frame.info["label"][3] for frame in sink.frames] == ["first", "second"]
+    await worker.close()
+
+
+@pytest.mark.anyio
+async def test_worker_does_not_throttle_a_status_or_finalized_text_change() -> None:
+    sink = RecordingSink()
+    clock = ManualClock()
+    worker = CaptionDisplayWorker(
+        sink,
+        renderer=LabelRenderer(),
+        monotonic=clock,
+        sleep=clock.sleep,
+        to_thread=immediate_to_thread,
+    )
+    await worker.start()
+    await worker.submit(view("starting"))
+    await worker.wait_idle()
+    await worker.submit(view("listening", finalized=("ready",)))
+    await worker.wait_idle()
+
+    assert clock.sleep_calls == []
+    await worker.close()
+
+
+@pytest.mark.anyio
+async def test_worker_isolates_and_sanitizes_sink_failures_via_callback() -> None:
+    sink = RecordingSink(show_failures=1)
+    display_errors: list[str | None] = []
+    worker = CaptionDisplayWorker(
+        sink,
+        renderer=LabelRenderer(),
+        on_display_error=display_errors.append,
+        to_thread=immediate_to_thread,
+    )
+    await worker.start()
+
+    await worker.submit(view("listening", partial="still transcribing"))
+    await worker.wait_idle()
+
+    assert len(display_errors) == 1
+    assert display_errors[0] is not None
+    assert "LCD update failed" in display_errors[0]
+    assert "private" not in display_errors[0]
+
+    await worker.submit(view("listening", partial="recovered"))
+    await worker.wait_idle()
+    assert display_errors[-1] is None
+    await worker.close()
+
+
+@pytest.mark.anyio
+async def test_worker_does_not_trust_exception_text_from_a_display_sink() -> None:
+    display_errors: list[str | None] = []
+    worker = CaptionDisplayWorker(
+        UnsafeDisplayErrorSink(),
+        renderer=LabelRenderer(),
+        on_display_error=display_errors.append,
+        to_thread=immediate_to_thread,
+    )
+    await worker.start()
+
+    await worker.submit(view("listening", partial="still safe"))
+    await worker.wait_idle()
+
+    assert display_errors
+    assert "LCD update failed" in (display_errors[-1] or "")
+    assert "private-value" not in (display_errors[-1] or "")
+    await worker.close()
+
+
+@pytest.mark.anyio
+async def test_worker_close_is_idempotent_and_ends_with_exact_off_frame() -> None:
+    sink = RecordingSink()
+    renderer = CaptionFrameRenderer()
+    worker = CaptionDisplayWorker(
+        sink,
+        renderer=renderer,
+        to_thread=immediate_to_thread,
+    )
+    await worker.start()
+    await worker.submit(view("listening", partial="temporary speech"))
+    await worker.wait_idle()
+
+    await worker.close()
+    await worker.close()
+
+    expected = renderer.render(view("not_listening", message="Not listening"))
+    assert len(sink.frames) == 2
+    assert ImageChops.difference(sink.frames[-1], expected).getbbox() is None
+    assert renderer.layout(view("not_listening")).heading == "NOT LISTENING"
+    assert sink.close_calls == 1
+
+
+@pytest.mark.anyio
+async def test_worker_close_failure_is_sanitized_and_never_raised() -> None:
+    sink = RecordingSink(close_failure=True)
+    display_errors: list[str | None] = []
+    worker = CaptionDisplayWorker(
+        sink,
+        renderer=LabelRenderer(),
+        on_display_error=display_errors.append,
+        to_thread=immediate_to_thread,
+    )
+
+    await worker.close()
+
+    assert sink.close_calls == 1
+    assert display_errors
+    assert "LCD shutdown failed" in (display_errors[-1] or "")
+    assert "gpio-secret" not in (display_errors[-1] or "")
