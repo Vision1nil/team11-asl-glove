@@ -4,15 +4,60 @@ from __future__ import annotations
 
 import argparse
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI
 
+from asl_glove.audio import ArecordMicrophone, PcmUtteranceSegmenter
+from asl_glove.caption_runtime import (
+    CaptionMicrophone,
+    CaptionProvider,
+    CaptionSegmenter,
+    R4CaptionSession,
+)
+from asl_glove.captions import (
+    CaptionController,
+    CaptionDisplayOutput,
+    CaptionSession,
+)
+from asl_glove.hub import SensorHub
+from asl_glove.lcd import CaptionDisplayWorker, DisplaySink, create_display_sink
+from asl_glove.openai_transcription import OpenAITranscriptionSession
 from asl_glove.settings import Settings, load_env_file
 from asl_glove.sources import create_sensor_source
 from asl_glove.web import create_app
+
+
+@dataclass(frozen=True, slots=True)
+class CaptionFactories:
+    """Immutable composition seams for real R4 services and unit tests."""
+
+    microphone_factory: Callable[..., CaptionMicrophone] = ArecordMicrophone
+    provider_factory: Callable[..., CaptionProvider] = OpenAITranscriptionSession
+    segmenter_factory: Callable[..., CaptionSegmenter] = PcmUtteranceSegmenter
+    session_factory: Callable[..., CaptionSession] = R4CaptionSession
+    display_sink_factory: Callable[..., DisplaySink] = create_display_sink
+    display_worker_factory: Callable[..., CaptionDisplayOutput] = CaptionDisplayWorker
+
+
+DEFAULT_CAPTION_FACTORIES = CaptionFactories()
+
+
+class _UnavailableCaptionDisplay:
+    """Safe display boundary used after synchronous LCD initialization fails."""
+
+    async def start(self) -> None:
+        raise RuntimeError("LCD display unavailable.")
+
+    async def submit(self, view: object) -> bool:
+        del view
+        raise RuntimeError("LCD display unavailable.")
+
+    async def close(self) -> None:
+        return
 
 
 def load_settings(
@@ -29,16 +74,101 @@ def load_settings(
     return Settings.from_mapping(values)
 
 
+def build_caption_controller(
+    *,
+    settings: Settings,
+    hub: SensorHub,
+    factories: CaptionFactories = DEFAULT_CAPTION_FACTORIES,
+) -> CaptionController | None:
+    """Compose the optional caption service without opening audio hardware."""
+    if not settings.caption_service_enabled:
+        return None
+
+    controller_holder: list[CaptionController] = []
+
+    async def report_display_error(message: str | None) -> None:
+        if controller_holder:
+            await controller_holder[0].report_display_error(message)
+
+    display: CaptionDisplayOutput | None = None
+    if settings.lcd_enabled:
+        try:
+            sink = factories.display_sink_factory(
+                enabled=True,
+                chip_select=settings.lcd_cs_pin,
+                data_command=settings.lcd_dc_pin,
+                reset=settings.lcd_reset_pin,
+                backlight=settings.lcd_backlight_pin,
+                rotation=settings.lcd_rotation,
+                baudrate=settings.lcd_baudrate,
+            )
+            display = factories.display_worker_factory(
+                sink,
+                on_display_error=report_display_error,
+            )
+        except Exception:
+            display = _UnavailableCaptionDisplay()
+
+    session_factory = None
+    api_key = settings.openai_api_key
+    if api_key is not None:
+
+        def create_caption_session() -> CaptionSession:
+            microphone = factories.microphone_factory(
+                device=settings.audio_device,
+                sample_rate=settings.audio_sample_rate,
+                frame_ms=settings.audio_chunk_ms,
+            )
+            provider = factories.provider_factory(
+                api_key=api_key,
+                model=settings.caption_model,
+                delay=settings.caption_delay,
+            )
+            segmenter = factories.segmenter_factory(
+                sample_rate=settings.audio_sample_rate,
+                frame_ms=settings.audio_chunk_ms,
+                rms_threshold=settings.audio_rms_threshold,
+                silence_ms=settings.audio_silence_ms,
+                soft_commit_ms=settings.audio_soft_commit_ms,
+                max_utterance_ms=settings.audio_max_utterance_ms,
+            )
+            return factories.session_factory(
+                microphone=microphone,
+                provider=provider,
+                segmenter=segmenter,
+            )
+
+        session_factory = create_caption_session
+
+    controller = CaptionController(
+        hub=hub,
+        session_factory=session_factory,
+        display=display,
+        cleanup_timeout_s=8.0,
+    )
+    controller_holder.append(controller)
+    return controller
+
+
 def build_application(
     *,
     env_path: str | Path = ".env",
     environ: Mapping[str, str] | None = None,
     demo: bool = False,
+    caption_factories: CaptionFactories = DEFAULT_CAPTION_FACTORIES,
 ) -> FastAPI:
     settings = load_settings(env_path=env_path, environ=environ, demo=demo)
     source = create_sensor_source(settings)
+    hub = SensorHub()
+    caption_controller = build_caption_controller(
+        settings=settings,
+        hub=hub,
+        factories=caption_factories,
+    )
     app = create_app(
+        hub=hub,
         source=source,
+        caption_controller=caption_controller,
         data_root=settings.data_root,
         model_root=settings.model_root,
     )

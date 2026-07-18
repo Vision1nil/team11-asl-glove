@@ -18,7 +18,11 @@ FLEX_PIN_NAMES = (
 SENSOR_SOURCES = frozenset({"serial", "demo"})
 CAPTION_DELAYS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 CAPTION_AUDIO_SAMPLE_RATE = 24_000
-LCD_ROTATIONS = frozenset({0, 90, 180, 270})
+CAPTION_PRE_ROLL_MS = 200
+CAPTION_ONSET_MS = 80
+CAPTION_MIN_SPEECH_MS = 160
+CAPTION_SOFT_SILENCE_MS = 200
+LCD_ROTATIONS = frozenset({90, 270})
 _SYMBOLIC_PIN_PATTERN = re.compile(r"[A-Z][A-Z0-9_]*\Z")
 
 
@@ -83,6 +87,42 @@ def _optional_symbolic_pin(name: str, value: object | None) -> str | None:
     if _SYMBOLIC_PIN_PATTERN.fullmatch(text) is None:
         raise SettingsError(f"{name} must be a symbolic board pin name such as D25 or CE0")
     return text
+
+
+def _validate_caption_audio_timings(
+    *,
+    chunk_ms: int,
+    silence_ms: int,
+    soft_commit_ms: int,
+    max_utterance_ms: int,
+) -> None:
+    implicit_timings = (
+        CAPTION_PRE_ROLL_MS,
+        CAPTION_ONSET_MS,
+        CAPTION_MIN_SPEECH_MS,
+        CAPTION_SOFT_SILENCE_MS,
+    )
+    if any(timing % chunk_ms for timing in implicit_timings):
+        raise SettingsError(
+            "AUDIO_CHUNK_MS is incompatible: every caption timing must be a "
+            "multiple of AUDIO_CHUNK_MS"
+        )
+
+    configured_timings = {
+        "AUDIO_SILENCE_MS": silence_ms,
+        "AUDIO_SOFT_COMMIT_MS": soft_commit_ms,
+        "AUDIO_MAX_UTTERANCE_MS": max_utterance_ms,
+    }
+    for name, timing in configured_timings.items():
+        if timing % chunk_ms:
+            raise SettingsError(f"{name} must be a multiple of AUDIO_CHUNK_MS")
+
+    if silence_ms < CAPTION_SOFT_SILENCE_MS:
+        raise SettingsError(f"AUDIO_SILENCE_MS must be at least {CAPTION_SOFT_SILENCE_MS}")
+    if max_utterance_ms < CAPTION_MIN_SPEECH_MS:
+        raise SettingsError(f"AUDIO_MAX_UTTERANCE_MS must be at least {CAPTION_MIN_SPEECH_MS}")
+    if soft_commit_ms > max_utterance_ms:
+        raise SettingsError("AUDIO_SOFT_COMMIT_MS must not exceed AUDIO_MAX_UTTERANCE_MS")
 
 
 def _required_absolute_path(name: str, value: object | None) -> Path:
@@ -173,11 +213,38 @@ class Settings:
         if audio_sample_rate != CAPTION_AUDIO_SAMPLE_RATE:
             raise SettingsError("AUDIO_SAMPLE_RATE is fixed at 24000 Hz")
 
+        audio_chunk_ms = _positive_int(
+            "AUDIO_CHUNK_MS",
+            values.get("AUDIO_CHUNK_MS"),
+            20,
+        )
+        audio_silence_ms = _positive_int(
+            "AUDIO_SILENCE_MS",
+            values.get("AUDIO_SILENCE_MS"),
+            700,
+        )
+        audio_soft_commit_ms = _positive_int(
+            "AUDIO_SOFT_COMMIT_MS",
+            values.get("AUDIO_SOFT_COMMIT_MS"),
+            4_000,
+        )
+        audio_max_utterance_ms = _positive_int(
+            "AUDIO_MAX_UTTERANCE_MS",
+            values.get("AUDIO_MAX_UTTERANCE_MS"),
+            10_000,
+        )
+        _validate_caption_audio_timings(
+            chunk_ms=audio_chunk_ms,
+            silence_ms=audio_silence_ms,
+            soft_commit_ms=audio_soft_commit_ms,
+            max_utterance_ms=audio_max_utterance_ms,
+        )
+
         raw_lcd_rotation = _text(values.get("LCD_ROTATION"))
         try:
             lcd_rotation = int(raw_lcd_rotation) if raw_lcd_rotation else 90
         except ValueError as exc:
-            raise SettingsError("LCD_ROTATION must be one of: 0, 90, 180, 270") from exc
+            raise SettingsError("LCD_ROTATION must be one of: 90, 270") from exc
         if lcd_rotation not in LCD_ROTATIONS:
             choices = ", ".join(str(rotation) for rotation in sorted(LCD_ROTATIONS))
             raise SettingsError(f"LCD_ROTATION must be one of: {choices}")
@@ -201,31 +268,15 @@ class Settings:
             caption_delay=caption_delay,
             audio_device=_text(values.get("AUDIO_DEVICE")) or "default",
             audio_sample_rate=audio_sample_rate,
-            audio_chunk_ms=_positive_int(
-                "AUDIO_CHUNK_MS",
-                values.get("AUDIO_CHUNK_MS"),
-                20,
-            ),
+            audio_chunk_ms=audio_chunk_ms,
             audio_rms_threshold=_non_negative_float(
                 "AUDIO_RMS_THRESHOLD",
                 values.get("AUDIO_RMS_THRESHOLD"),
                 500.0,
             ),
-            audio_silence_ms=_positive_int(
-                "AUDIO_SILENCE_MS",
-                values.get("AUDIO_SILENCE_MS"),
-                700,
-            ),
-            audio_soft_commit_ms=_positive_int(
-                "AUDIO_SOFT_COMMIT_MS",
-                values.get("AUDIO_SOFT_COMMIT_MS"),
-                4_000,
-            ),
-            audio_max_utterance_ms=_positive_int(
-                "AUDIO_MAX_UTTERANCE_MS",
-                values.get("AUDIO_MAX_UTTERANCE_MS"),
-                10_000,
-            ),
+            audio_silence_ms=audio_silence_ms,
+            audio_soft_commit_ms=audio_soft_commit_ms,
+            audio_max_utterance_ms=audio_max_utterance_ms,
             lcd_enabled=_boolean("LCD_ENABLED", values.get("LCD_ENABLED"), False),
             lcd_cs_pin=_symbolic_pin("LCD_CS_PIN", values.get("LCD_CS_PIN"), "CE0"),
             lcd_dc_pin=_symbolic_pin("LCD_DC_PIN", values.get("LCD_DC_PIN"), "D25"),

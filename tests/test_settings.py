@@ -239,17 +239,51 @@ def test_lcd_symbolic_pins_optional_backlight_rotation_and_baudrate_are_parsed()
     assert blank_backlight.lcd_backlight_pin is None
 
 
-@pytest.mark.parametrize("rotation", ["0", "90", "180", "270"])
-def test_lcd_rotation_accepts_quarter_turns(rotation: str) -> None:
+@pytest.mark.parametrize("rotation", ["90", "270"])
+def test_lcd_rotation_accepts_landscape_turns(rotation: str) -> None:
     settings = Settings.from_mapping(ROOT_VALUES | {"LCD_ROTATION": rotation})
 
     assert settings.lcd_rotation == int(rotation)
 
 
-@pytest.mark.parametrize("rotation", ["-90", "45", "360"])
-def test_lcd_rotation_is_limited_to_quarter_turns(rotation: str) -> None:
+@pytest.mark.parametrize("rotation", ["-90", "0", "45", "180", "360"])
+def test_lcd_rotation_is_limited_to_landscape_turns(rotation: str) -> None:
     with pytest.raises(SettingsError, match="LCD_ROTATION"):
         Settings.from_mapping(ROOT_VALUES | {"LCD_ROTATION": rotation})
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("AUDIO_CHUNK_MS", "30"),
+        ("AUDIO_SILENCE_MS", "710"),
+        ("AUDIO_SOFT_COMMIT_MS", "4010"),
+        ("AUDIO_MAX_UTTERANCE_MS", "10010"),
+    ],
+)
+def test_audio_timing_settings_must_align_to_complete_chunks(name: str, value: str) -> None:
+    with pytest.raises(SettingsError, match=rf"{name}.*multiple.*AUDIO_CHUNK_MS"):
+        Settings.from_mapping(ROOT_VALUES | {name: value})
+
+
+def test_audio_timing_relationships_are_validated_before_listening() -> None:
+    with pytest.raises(SettingsError, match=r"AUDIO_SILENCE_MS.*at least 200"):
+        Settings.from_mapping(ROOT_VALUES | {"AUDIO_SILENCE_MS": "160"})
+
+    with pytest.raises(SettingsError, match=r"AUDIO_MAX_UTTERANCE_MS.*at least 160"):
+        Settings.from_mapping(ROOT_VALUES | {"AUDIO_MAX_UTTERANCE_MS": "120"})
+
+    with pytest.raises(
+        SettingsError,
+        match=r"AUDIO_SOFT_COMMIT_MS.*not exceed AUDIO_MAX_UTTERANCE_MS",
+    ):
+        Settings.from_mapping(
+            ROOT_VALUES
+            | {
+                "AUDIO_SOFT_COMMIT_MS": "5000",
+                "AUDIO_MAX_UTTERANCE_MS": "4000",
+            }
+        )
 
 
 @pytest.mark.parametrize(

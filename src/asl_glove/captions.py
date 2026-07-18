@@ -346,7 +346,8 @@ class CaptionSession(Protocol):
     session is genuinely ready for microphone audio. ``receive`` yields typed,
     item-keyed transcript events. ``stop`` must be idempotent and interrupt a
     concurrent ``start`` or ``receive`` call so controller cleanup stays
-    bounded.
+    bounded; it closes the microphone before clearing unfinished provider
+    audio and closing the provider connection.
     """
 
     async def start(self) -> None: ...

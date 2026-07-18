@@ -1,12 +1,22 @@
 import tomllib
+from dataclasses import FrozenInstanceError
 from importlib.metadata import version
 from pathlib import Path
+from typing import Any
 
 import pytest
 import uvicorn
 
-from asl_glove.launcher import build_application, load_settings
+from asl_glove.audio import AudioClear
+from asl_glove.hub import SensorHub
+from asl_glove.launcher import (
+    CaptionFactories,
+    build_application,
+    build_caption_controller,
+    load_settings,
+)
 from asl_glove.packet_feed import PacketFeed
+from asl_glove.settings import Settings
 from asl_glove.sources import DemoSensorSource, SensorSourceError, SerialSensorSource
 
 
@@ -19,6 +29,132 @@ def write_env(path: Path, source: str = "serial", port: str = "") -> None:
         f"MODEL_ROOT={path.parent / 'runtime' / 'models'}\n",
         encoding="utf-8",
     )
+
+
+class LauncherMicrophone:
+    def __init__(self, calls: list[tuple[str, dict[str, object]]]) -> None:
+        self.calls = calls
+        self.closed = False
+
+    async def start(self) -> None:
+        self.calls.append(("microphone.start", {}))
+
+    async def frames(self) -> Any:
+        while not self.closed:
+            await __import__("asyncio").sleep(0)
+        if False:
+            yield b""
+
+    async def close(self) -> None:
+        self.closed = True
+        self.calls.append(("microphone.close", {}))
+
+
+class LauncherProvider:
+    def __init__(self, calls: list[tuple[str, dict[str, object]]]) -> None:
+        self.calls = calls
+
+    async def open(self) -> None:
+        self.calls.append(("provider.open", {}))
+
+    async def send(self, action: object) -> None:
+        self.calls.append((f"provider.send.{type(action).__name__}", {}))
+
+    async def receive(self) -> Any:
+        await __import__("asyncio").Event().wait()
+
+    async def close(self) -> None:
+        self.calls.append(("provider.close", {}))
+
+
+class LauncherSegmenter:
+    def feed(self, frame: bytes) -> list[object]:
+        del frame
+        return []
+
+    def stop(self) -> list[AudioClear]:
+        return [AudioClear()]
+
+
+class LauncherDisplay:
+    def __init__(self) -> None:
+        self.started = 0
+        self.closed = 0
+        self.views: list[object] = []
+
+    async def start(self) -> None:
+        self.started += 1
+
+    async def submit(self, view: object) -> bool:
+        self.views.append(view)
+        return True
+
+    async def close(self) -> None:
+        self.closed += 1
+
+
+class FactoryRecorder:
+    def __init__(self, *, sink_error: Exception | None = None) -> None:
+        self.calls: list[tuple[str, dict[str, object]]] = []
+        self.sink_error = sink_error
+        self.display = LauncherDisplay()
+        self.display_error_callback: Any = None
+
+    def microphone(self, **kwargs: object) -> LauncherMicrophone:
+        self.calls.append(("microphone.factory", kwargs))
+        return LauncherMicrophone(self.calls)
+
+    def provider(self, **kwargs: object) -> LauncherProvider:
+        self.calls.append(("provider.factory", kwargs))
+        return LauncherProvider(self.calls)
+
+    def segmenter(self, **kwargs: object) -> LauncherSegmenter:
+        self.calls.append(("segmenter.factory", kwargs))
+        return LauncherSegmenter()
+
+    def session(self, **kwargs: object) -> object:
+        self.calls.append(("session.factory", kwargs))
+        from asl_glove.caption_runtime import R4CaptionSession
+
+        return R4CaptionSession(**kwargs)  # type: ignore[arg-type]
+
+    def display_sink(self, **kwargs: object) -> object:
+        self.calls.append(("display_sink.factory", kwargs))
+        if self.sink_error is not None:
+            raise self.sink_error
+        return object()
+
+    def display_worker(
+        self,
+        sink: object,
+        *,
+        on_display_error: object,
+    ) -> LauncherDisplay:
+        del sink
+        self.calls.append(("display_worker.factory", {}))
+        self.display_error_callback = on_display_error
+        return self.display
+
+    def factories(self) -> CaptionFactories:
+        return CaptionFactories(
+            microphone_factory=self.microphone,
+            provider_factory=self.provider,
+            segmenter_factory=self.segmenter,
+            session_factory=self.session,
+            display_sink_factory=self.display_sink,
+            display_worker_factory=self.display_worker,
+        )
+
+
+def caption_settings(**overrides: object) -> Settings:
+    values: dict[str, object] = {
+        "DATA_ROOT": "/tmp/asl-glove-caption-tests/recordings",
+        "MODEL_ROOT": "/tmp/asl-glove-caption-tests/models",
+        "CAPTION_SERVICE_ENABLED": "true",
+        "OPENAI_API_KEY": "sk-private-test-value",
+    }
+    values.update(overrides)
+    return Settings.from_mapping(values)
 
 
 def test_environment_values_override_env_file(tmp_path: Path) -> None:
@@ -110,3 +246,196 @@ def test_uvicorn_selects_a_real_websocket_protocol() -> None:
     config.load()
 
     assert config.ws_protocol_class is not None
+
+
+def test_caption_factories_are_immutable() -> None:
+    recorder = FactoryRecorder()
+    factories = recorder.factories()
+
+    with pytest.raises(FrozenInstanceError):
+        factories.microphone_factory = recorder.microphone  # type: ignore[misc]
+
+
+def test_disabled_caption_service_constructs_no_caption_or_lcd_component() -> None:
+    recorder = FactoryRecorder()
+    settings = caption_settings(CAPTION_SERVICE_ENABLED="false", LCD_ENABLED="true")
+
+    controller = build_caption_controller(
+        settings=settings,
+        hub=SensorHub(),
+        factories=recorder.factories(),
+    )
+
+    assert controller is None
+    assert recorder.calls == []
+
+
+@pytest.mark.anyio
+async def test_blank_key_keeps_dashboard_and_optional_lcd_available_without_audio() -> None:
+    recorder = FactoryRecorder()
+    controller = build_caption_controller(
+        settings=caption_settings(OPENAI_API_KEY="", LCD_ENABLED="true"),
+        hub=SensorHub(),
+        factories=recorder.factories(),
+    )
+    assert controller is not None
+
+    snapshot = await controller.startup()
+
+    assert snapshot.available is False
+    assert snapshot.status == "not_listening"
+    assert recorder.display.started == 1
+    assert [name for name, _ in recorder.calls] == [
+        "display_sink.factory",
+        "display_worker.factory",
+    ]
+    await controller.shutdown()
+
+
+@pytest.mark.anyio
+async def test_configured_audio_factories_remain_lazy_until_listening_is_enabled() -> None:
+    recorder = FactoryRecorder()
+    controller = build_caption_controller(
+        settings=caption_settings(
+            AUDIO_DEVICE="plughw:CARD=Device,DEV=0",
+            CAPTION_MODEL="gpt-realtime-whisper",
+            CAPTION_DELAY="minimal",
+        ),
+        hub=SensorHub(),
+        factories=recorder.factories(),
+    )
+    assert controller is not None
+    assert recorder.calls == []
+
+    await controller.startup()
+    assert recorder.calls == []
+    snapshot = await controller.set_listening(True)
+
+    assert snapshot.status == "listening"
+    microphone_kwargs = next(
+        kwargs for name, kwargs in recorder.calls if name == "microphone.factory"
+    )
+    provider_kwargs = next(kwargs for name, kwargs in recorder.calls if name == "provider.factory")
+    assert microphone_kwargs == {
+        "device": "plughw:CARD=Device,DEV=0",
+        "sample_rate": 24_000,
+        "frame_ms": 20,
+    }
+    assert provider_kwargs["model"] == "gpt-realtime-whisper"
+    assert provider_kwargs["delay"] == "minimal"
+    assert provider_kwargs["api_key"] == "sk-private-test-value"
+    await controller.set_listening(False)
+    await controller.shutdown()
+
+
+def test_lcd_disabled_never_calls_the_display_sink_factory() -> None:
+    recorder = FactoryRecorder()
+
+    controller = build_caption_controller(
+        settings=caption_settings(LCD_ENABLED="false"),
+        hub=SensorHub(),
+        factories=recorder.factories(),
+    )
+
+    assert controller is not None
+    assert "display_sink.factory" not in [name for name, _ in recorder.calls]
+
+
+@pytest.mark.anyio
+async def test_lcd_initialization_failure_is_generic_and_does_not_disable_listening() -> None:
+    secret = "sk-display-driver-secret"
+    recorder = FactoryRecorder(sink_error=RuntimeError(secret))
+    controller = build_caption_controller(
+        settings=caption_settings(LCD_ENABLED="true"),
+        hub=SensorHub(),
+        factories=recorder.factories(),
+    )
+    assert controller is not None
+
+    started = await controller.startup()
+    listening = await controller.set_listening(True)
+
+    assert started.display_error == "LCD display unavailable."
+    assert secret not in repr(started)
+    assert listening.status == "listening"
+    assert listening.display_error == "LCD display unavailable."
+    await controller.shutdown()
+
+
+@pytest.mark.anyio
+async def test_display_worker_callback_reports_only_a_generic_safe_error() -> None:
+    recorder = FactoryRecorder()
+    controller = build_caption_controller(
+        settings=caption_settings(LCD_ENABLED="true"),
+        hub=SensorHub(),
+        factories=recorder.factories(),
+    )
+    assert controller is not None
+    await controller.startup()
+
+    await recorder.display_error_callback("driver leaked sk-callback-secret")
+    failed = await controller.current_snapshot()
+    await recorder.display_error_callback(None)
+    recovered = await controller.current_snapshot()
+
+    assert failed.display_error == "LCD display unavailable."
+    assert "sk-callback-secret" not in repr(failed)
+    assert recovered.display_error is None
+    await controller.shutdown()
+
+
+def test_build_application_shares_one_explicit_hub_with_caption_controller() -> None:
+    recorder = FactoryRecorder()
+
+    app = build_application(
+        demo=True,
+        environ={
+            "DATA_ROOT": "/tmp/asl-glove-test/recordings",
+            "MODEL_ROOT": "/tmp/asl-glove-test/models",
+            "CAPTION_SERVICE_ENABLED": "true",
+            "OPENAI_API_KEY": "sk-private-test-value",
+        },
+        caption_factories=recorder.factories(),
+    )
+
+    assert app.state.caption_controller is not None
+    assert app.state.caption_controller.hub is app.state.hub
+    assert app.state.caption_controller._cleanup_timeout_s == 8.0
+
+
+def test_demo_changes_only_sensor_source_and_keeps_real_audio_configuration_lazy() -> None:
+    recorder = FactoryRecorder()
+
+    app = build_application(
+        demo=True,
+        environ={
+            "DATA_ROOT": "/tmp/asl-glove-test/recordings",
+            "MODEL_ROOT": "/tmp/asl-glove-test/models",
+            "CAPTION_SERVICE_ENABLED": "true",
+            "OPENAI_API_KEY": "sk-private-test-value",
+            "AUDIO_DEVICE": "plughw:CARD=Device,DEV=0",
+        },
+        caption_factories=recorder.factories(),
+    )
+
+    assert isinstance(app.state.source, DemoSensorSource)
+    assert app.state.settings.audio_device == "plughw:CARD=Device,DEV=0"
+    assert recorder.calls == []
+
+
+def test_disabled_application_has_no_caption_controller_even_when_lcd_is_enabled() -> None:
+    recorder = FactoryRecorder()
+
+    app = build_application(
+        demo=True,
+        environ={
+            "DATA_ROOT": "/tmp/asl-glove-test/recordings",
+            "MODEL_ROOT": "/tmp/asl-glove-test/models",
+            "CAPTION_SERVICE_ENABLED": "false",
+            "LCD_ENABLED": "true",
+        },
+        caption_factories=recorder.factories(),
+    )
+
+    assert app.state.caption_controller is None
+    assert recorder.calls == []
