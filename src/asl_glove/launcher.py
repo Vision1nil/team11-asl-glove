@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -92,6 +93,7 @@ def build_caption_controller(
 
     display: CaptionDisplayOutput | None = None
     if settings.lcd_enabled:
+        sink: DisplaySink | None = None
         try:
             sink = factories.display_sink_factory(
                 enabled=True,
@@ -107,9 +109,13 @@ def build_caption_controller(
                 on_display_error=report_display_error,
             )
         except Exception:
+            if sink is not None:
+                with suppress(Exception):
+                    sink.close()
             display = _UnavailableCaptionDisplay()
 
     session_factory = None
+    unavailable_reason: tuple[str, str] | None = None
     api_key = settings.openai_api_key
     if api_key is not None:
 
@@ -139,12 +145,18 @@ def build_caption_controller(
             )
 
         session_factory = create_caption_session
+    else:
+        unavailable_reason = (
+            "caption_api_key_missing",
+            "OPENAI_API_KEY is required to start caption listening on this R4.",
+        )
 
     controller = CaptionController(
         hub=hub,
         session_factory=session_factory,
         display=display,
         cleanup_timeout_s=8.0,
+        unavailable_reason=unavailable_reason,
     )
     controller_holder.append(controller)
     return controller

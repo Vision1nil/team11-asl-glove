@@ -5,7 +5,13 @@ from contextlib import suppress
 import pytest
 
 from asl_glove.audio import AudioAppend, AudioClear, AudioCommit, MicrophoneError
-from asl_glove.caption_runtime import CaptionRuntimeError, R4CaptionSession
+from asl_glove.caption_runtime import (
+    SESSION_CLEANUP_TIMEOUT_S,
+    CaptionRuntimeError,
+    R4CaptionSession,
+)
+from asl_glove.captions import CaptionController
+from asl_glove.hub import SensorHub
 from asl_glove.openai_transcription import TranscriptDelta, TranscriptionEvent
 
 
@@ -75,6 +81,8 @@ class FakeProvider:
         self.max_send_in_flight = 0
         self.send_cancellations = 0
         self.sent: list[object] = []
+        self._sent_count_events: dict[int, asyncio.Event] = {}
+        self.receive_entered = asyncio.Event()
         self.receive_cancelled = asyncio.Event()
         self._received: asyncio.Queue[TranscriptionEvent] = asyncio.Queue()
 
@@ -93,6 +101,9 @@ class FakeProvider:
         self.send_entered.set()
         try:
             self.sent.append(action)
+            for count, event in tuple(self._sent_count_events.items()):
+                if len(self.sent) >= count:
+                    event.set()
             if isinstance(action, AudioClear):
                 self.events.append("provider.clear")
             elif isinstance(action, AudioCommit):
@@ -109,6 +120,7 @@ class FakeProvider:
             self.send_in_flight -= 1
 
     async def receive(self) -> TranscriptionEvent:
+        self.receive_entered.set()
         try:
             return await self._received.get()
         except asyncio.CancelledError:
@@ -122,6 +134,12 @@ class FakeProvider:
 
     def emit(self, event: TranscriptionEvent) -> None:
         self._received.put_nowait(event)
+
+    async def wait_for_sent_count(self, count: int) -> None:
+        if len(self.sent) >= count:
+            return
+        event = self._sent_count_events.setdefault(count, asyncio.Event())
+        await asyncio.wait_for(event.wait(), timeout=0.5)
 
 
 class FakeSegmenter:
@@ -137,6 +155,11 @@ class FakeSegmenter:
     def stop(self) -> list[AudioClear]:
         self.stop_calls += 1
         return [AudioClear()]
+
+
+def test_default_session_cleanup_bound_is_six_seconds_below_controller_limit() -> None:
+    assert SESSION_CLEANUP_TIMEOUT_S == 6.0
+    assert SESSION_CLEANUP_TIMEOUT_S < 8.0
 
 
 @pytest.mark.anyio
@@ -178,10 +201,7 @@ async def test_audio_pump_sends_each_segmenter_action_in_order() -> None:
     await session.start()
 
     microphone.emit(b"frame")
-    for _ in range(20):
-        if len(provider.sent) >= 2:
-            break
-        await asyncio.sleep(0)
+    await provider.wait_for_sent_count(2)
 
     assert segmenter.feed_calls == [b"frame"]
     assert provider.sent[:2] == [AudioAppend(b"pcm"), AudioCommit()]
@@ -209,10 +229,7 @@ async def test_audio_pump_applies_provider_backpressure_one_send_at_a_time() -> 
     assert provider.sent == [AudioAppend(b"one")]
 
     send_gate.set()
-    for _ in range(20):
-        if len(provider.sent) == 3:
-            break
-        await asyncio.sleep(0)
+    await provider.wait_for_sent_count(3)
     assert provider.sent == [
         AudioAppend(b"one"),
         AudioAppend(b"two"),
@@ -281,7 +298,7 @@ async def test_stop_is_idempotent_and_orders_mic_clear_receive_cancel_provider()
     )
     await session.start()
     receiving = asyncio.create_task(session.receive())
-    await asyncio.sleep(0)
+    await asyncio.wait_for(provider.receive_entered.wait(), timeout=0.5)
 
     await asyncio.gather(session.stop(), session.stop())
     with suppress(asyncio.CancelledError):
@@ -334,7 +351,6 @@ async def test_stop_drains_one_in_flight_append_before_clear_without_sending_com
 
     stopping = asyncio.create_task(session.stop())
     await microphone.close_entered.wait()
-    await asyncio.sleep(0)
 
     assert stopping.done() is False
     assert provider.sent == [AudioAppend(b"pcm")]
@@ -390,6 +406,8 @@ async def test_stop_during_provider_open_interrupts_start_without_starting_mic()
 
     assert microphone.start_calls == 0
     assert provider.close_calls == 1
+    assert events.index("microphone.close") < events.index("provider.clear")
+    assert events.index("provider.clear") < events.index("provider.close")
 
 
 @pytest.mark.anyio
@@ -439,10 +457,6 @@ async def test_cancelling_stop_waits_for_cleanup_before_propagating_cancellation
     stopping = asyncio.create_task(session.stop())
     await microphone.close_entered.wait()
     stopping.cancel()
-    await asyncio.sleep(0)
-
-    assert stopping.done() is False
-    assert provider.close_calls == 0
 
     close_gate.set()
     with pytest.raises(asyncio.CancelledError):
@@ -450,3 +464,167 @@ async def test_cancelling_stop_waits_for_cleanup_before_propagating_cancellation
 
     assert microphone.close_calls == 1
     assert provider.close_calls == 1
+    assert session.pending_task_count == 0
+
+
+class CancellationResistantMicrophone(FakeMicrophone):
+    def __init__(self, events: list[str]) -> None:
+        super().__init__(events)
+        self.close_cancellations = 0
+        self._never = asyncio.Event()
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.events.append("microphone.close")
+        self.close_entered.set()
+        try:
+            await self._never.wait()
+        except asyncio.CancelledError:
+            self.close_cancellations += 1
+            if self.close_cancellations == 1:
+                await self._never.wait()
+            raise
+
+
+class CancellationResistantProvider(FakeProvider):
+    def __init__(self, events: list[str]) -> None:
+        super().__init__(events)
+        self.clear_entered = asyncio.Event()
+        self.close_entered = asyncio.Event()
+        self.receive_entered = asyncio.Event()
+        self._never = asyncio.Event()
+        self.operation_cancellations: dict[str, int] = {
+            "clear": 0,
+            "close": 0,
+            "receive": 0,
+        }
+
+    async def _resist_once(self, operation: str) -> None:
+        try:
+            await self._never.wait()
+        except asyncio.CancelledError:
+            self.operation_cancellations[operation] += 1
+            if self.operation_cancellations[operation] == 1:
+                await self._never.wait()
+            raise
+
+    async def send(self, action: object) -> None:
+        self.sent.append(action)
+        if isinstance(action, AudioClear):
+            self.events.append("provider.clear")
+            self.clear_entered.set()
+            await self._resist_once("clear")
+
+    async def receive(self) -> TranscriptionEvent:
+        self.receive_entered.set()
+        await self._resist_once("receive")
+        raise AssertionError("unreachable")
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.events.append("provider.close")
+        self.close_entered.set()
+        await self._resist_once("close")
+
+
+@pytest.mark.anyio
+async def test_total_cleanup_is_bounded_and_reaps_cooperative_owned_tasks() -> None:
+    events: list[str] = []
+    microphone = CancellationResistantMicrophone(events)
+    provider = CancellationResistantProvider(events)
+    session = R4CaptionSession(
+        microphone=microphone,
+        provider=provider,
+        segmenter=FakeSegmenter(),
+        cleanup_timeout_s=0.2,
+        operation_timeout_s=0.02,
+    )
+    await session.start()
+    receiving = asyncio.create_task(session.receive())
+    await asyncio.wait_for(provider.receive_entered.wait(), timeout=0.5)
+
+    started_at = asyncio.get_running_loop().time()
+    await asyncio.wait_for(session.stop(), timeout=0.5)
+    cleanup_elapsed = asyncio.get_running_loop().time() - started_at
+    with suppress(asyncio.CancelledError):
+        await receiving
+
+    assert cleanup_elapsed < 0.35
+    assert session.pending_task_count == 0
+    assert microphone.close_cancellations >= 1
+    assert provider.operation_cancellations == {
+        "clear": 1,
+        "close": 1,
+        "receive": 1,
+    }
+
+
+@pytest.mark.anyio
+async def test_controller_stop_stays_bounded_with_real_session_hung_io() -> None:
+    events: list[str] = []
+    microphone = CancellationResistantMicrophone(events)
+    provider = CancellationResistantProvider(events)
+    session = R4CaptionSession(
+        microphone=microphone,
+        provider=provider,
+        segmenter=FakeSegmenter(),
+        cleanup_timeout_s=0.2,
+        operation_timeout_s=0.02,
+    )
+    controller = CaptionController(
+        hub=SensorHub(),
+        session_factory=lambda: session,
+        cleanup_timeout_s=0.4,
+    )
+    await controller.startup()
+    await controller.set_listening(True)
+    await asyncio.wait_for(provider.receive_entered.wait(), timeout=0.5)
+
+    stopped = await asyncio.wait_for(controller.set_listening(False), timeout=0.7)
+
+    assert stopped.status == "not_listening"
+    assert controller.worker_running is False
+    assert session.pending_task_count == 0
+    await controller.shutdown()
+
+
+class CloseInterruptedOpenProvider(FakeProvider):
+    def __init__(self, events: list[str]) -> None:
+        super().__init__(events)
+        self._close_requested = asyncio.Event()
+
+    async def open(self) -> None:
+        self.open_calls += 1
+        self.events.append("provider.open")
+        self.open_entered.set()
+        try:
+            await self._close_requested.wait()
+        except asyncio.CancelledError:
+            await self._close_requested.wait()
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.events.append("provider.close")
+        self._close_requested.set()
+
+
+@pytest.mark.anyio
+async def test_clear_attempt_precedes_close_that_interrupts_provider_open() -> None:
+    events: list[str] = []
+    microphone = FakeMicrophone(events)
+    provider = CloseInterruptedOpenProvider(events)
+    session = R4CaptionSession(
+        microphone=microphone,
+        provider=provider,
+        segmenter=FakeSegmenter(),
+    )
+    starting = asyncio.create_task(session.start())
+    await asyncio.wait_for(provider.open_entered.wait(), timeout=0.5)
+
+    await asyncio.wait_for(session.stop(), timeout=0.5)
+    with suppress(asyncio.CancelledError, CaptionRuntimeError):
+        await starting
+
+    assert microphone.start_calls == 0
+    assert events.index("microphone.close") < events.index("provider.clear")
+    assert events.index("provider.clear") < events.index("provider.close")

@@ -417,6 +417,7 @@ class CaptionController:
         state: CaptionState | None = None,
         display: CaptionDisplayOutput | None = None,
         cleanup_timeout_s: float = 1.0,
+        unavailable_reason: tuple[str, str] | None = None,
     ) -> None:
         if (
             isinstance(cleanup_timeout_s, bool)
@@ -430,6 +431,7 @@ class CaptionController:
         self._state = state or CaptionState()
         self._display = display
         self._cleanup_timeout_s = float(cleanup_timeout_s)
+        self._unavailable_reason = unavailable_reason
         self._lock = asyncio.Lock()
         self._publication_lock = asyncio.Lock()
         self._generation = 0
@@ -467,7 +469,6 @@ class CaptionController:
             self._state.stop()
             snapshot = self._state.set_available(self._session_factory is not None)
 
-        await self._publish_dashboard(snapshot)
         if self._display is not None:
             try:
                 await self._display.start()
@@ -475,7 +476,7 @@ class CaptionController:
                 raise
             except Exception:
                 await self.report_display_error("LCD display unavailable.")
-        await self._submit_display(snapshot.display_view())
+        await self._publish(snapshot)
         return await self.current_snapshot()
 
     async def set_listening(self, enabled: bool) -> CaptionSnapshot:
@@ -498,6 +499,9 @@ class CaptionController:
                         "Caption listening is not running on this R4.",
                     )
                 if self._session_factory is None or not self._state.snapshot.available:
+                    if self._unavailable_reason is not None:
+                        code, message = self._unavailable_reason
+                        raise CaptionControllerError(code, message)
                     raise CaptionControllerError(
                         "captions_unavailable",
                         "Caption listening is unavailable on this R4.",
@@ -714,36 +718,44 @@ class CaptionController:
         run: _CaptionRun | None = None,
     ) -> bool:
         async with self._publication_lock:
-            if run is not None:
-                async with self._lock:
-                    if not self._run_is_current(run):
-                        return False
+            async with self._lock:
+                if run is not None and not self._run_is_current(run):
+                    return False
+                snapshot = self._state.snapshot
             await self._publish_dashboard(snapshot)
-            await self._submit_display(snapshot.display_view())
+            display_failed = await self._submit_display(snapshot.display_view())
+            if display_failed:
+                async with self._lock:
+                    before = self._state.snapshot
+                    snapshot = self._state.set_display_error("LCD display unavailable.")
+                if snapshot != before:
+                    await self._publish_dashboard(snapshot)
             return True
 
     async def _publish_dashboard(self, snapshot: CaptionSnapshot) -> None:
         await self.hub.patch_sections(captions=snapshot.dashboard_state())
 
-    async def _submit_display(self, view: CaptionDisplayView) -> None:
+    async def _submit_display(self, view: CaptionDisplayView) -> bool:
         if self._display is None or self._display_closed:
-            return
+            return False
         try:
             await self._display.submit(view)
         except asyncio.CancelledError:
             raise
         except Exception:
-            await self.report_display_error("LCD display unavailable.")
+            return True
+        return False
 
     async def report_display_error(self, message: str | None) -> CaptionSnapshot:
         """Publish a sanitized LCD failure without changing speech operation."""
         safe_message = None if message is None else "LCD display unavailable."
-        async with self._lock:
-            before = self._state.snapshot
-            snapshot = self._state.set_display_error(safe_message)
-        if snapshot != before:
-            await self._publish_dashboard(snapshot)
-        return snapshot
+        async with self._publication_lock:
+            async with self._lock:
+                before = self._state.snapshot
+                snapshot = self._state.set_display_error(safe_message)
+            if snapshot != before:
+                await self._publish_dashboard(snapshot)
+            return snapshot
 
     async def shutdown(self) -> None:
         """Stop transcription first, then close display output, all idempotently."""

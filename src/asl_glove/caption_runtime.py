@@ -11,15 +11,19 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import suppress
 from numbers import Real
-from typing import Protocol
+from typing import Any, Protocol, TypeVar, cast
 
 from asl_glove.audio import AudioAction, AudioClear
 from asl_glove.openai_transcription import TranscriptionEvent
 
 PUMP_DRAIN_TIMEOUT_S = 1.0
+SESSION_CLEANUP_TIMEOUT_S = 6.0
+OPERATION_TIMEOUT_S = 1.0
+
+_T = TypeVar("_T")
 
 
 class CaptionRuntimeError(RuntimeError):
@@ -76,27 +80,64 @@ class R4CaptionSession:
         provider: CaptionProvider,
         segmenter: CaptionSegmenter,
         pump_drain_timeout_s: float = PUMP_DRAIN_TIMEOUT_S,
+        cleanup_timeout_s: float = SESSION_CLEANUP_TIMEOUT_S,
+        operation_timeout_s: float = OPERATION_TIMEOUT_S,
     ) -> None:
-        if (
-            isinstance(pump_drain_timeout_s, bool)
-            or not isinstance(pump_drain_timeout_s, Real)
-            or not math.isfinite(pump_drain_timeout_s)
-            or pump_drain_timeout_s <= 0
-        ):
-            raise ValueError("pump_drain_timeout_s must be a finite positive real number")
+        self._validate_timeout("pump_drain_timeout_s", pump_drain_timeout_s)
+        self._validate_timeout("cleanup_timeout_s", cleanup_timeout_s)
+        self._validate_timeout("operation_timeout_s", operation_timeout_s)
+        if cleanup_timeout_s >= 8:
+            raise ValueError("cleanup_timeout_s must be shorter than the controller timeout")
         self._microphone = microphone
         self._provider = provider
         self._segmenter = segmenter
         self._pump_drain_timeout_s = float(pump_drain_timeout_s)
+        self._cleanup_timeout_s = float(cleanup_timeout_s)
+        self._operation_timeout_s = float(operation_timeout_s)
         self._lock = asyncio.Lock()
         self._start_task: asyncio.Task[None] | None = None
         self._stop_task: asyncio.Task[None] | None = None
         self._pump_task: asyncio.Task[None] | None = None
         self._receive_task: asyncio.Task[TranscriptionEvent] | None = None
+        self._owned_tasks: set[asyncio.Task[object]] = set()
         self._started = False
         self._stopping = False
         self._stopped = False
         self._clear_attempted = False
+
+    @staticmethod
+    def _validate_timeout(name: str, value: float) -> None:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, Real)
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise ValueError(f"{name} must be a finite positive real number")
+
+    @property
+    def pending_task_count(self) -> int:
+        """Number of session-owned tasks that have not finished."""
+        done_tasks = {task for task in self._owned_tasks if task.done()}
+        self._owned_tasks.difference_update(done_tasks)
+        return len(self._owned_tasks)
+
+    def _spawn(
+        self,
+        coroutine: Coroutine[Any, Any, _T],
+        *,
+        name: str,
+    ) -> asyncio.Task[_T]:
+        task = asyncio.create_task(coroutine, name=name)
+        owned_task = cast(asyncio.Task[object], task)
+        self._owned_tasks.add(owned_task)
+
+        def finished(completed: asyncio.Task[_T]) -> None:
+            self._owned_tasks.discard(cast(asyncio.Task[object], completed))
+            _consume_task(cast(asyncio.Task[object], completed))
+
+        task.add_done_callback(finished)
+        return task
 
     def __repr__(self) -> str:
         if self._stopped:
@@ -115,11 +156,10 @@ class R4CaptionSession:
             if self._stopping or self._stopped:
                 raise CaptionRuntimeError("Caption session has already stopped.")
             if self._start_task is None:
-                self._start_task = asyncio.create_task(
+                self._start_task = self._spawn(
                     self._start_once(),
                     name="r4-caption-start",
                 )
-                self._start_task.add_done_callback(_consume_task)
             start_task = self._start_task
 
         try:
@@ -141,11 +181,10 @@ class R4CaptionSession:
             if self._stopping:
                 raise asyncio.CancelledError
             self._started = True
-            self._pump_task = asyncio.create_task(
+            self._pump_task = self._spawn(
                 self._pump_audio(),
                 name="r4-caption-audio-pump",
             )
-            self._pump_task.add_done_callback(_consume_task)
 
     async def _raise_if_stopping(self) -> None:
         async with self._lock:
@@ -171,11 +210,10 @@ class R4CaptionSession:
                 raise asyncio.CancelledError
             if self._receive_task is not None:
                 raise CaptionRuntimeError("Caption receive is already in progress.")
-            provider_task = asyncio.create_task(
+            provider_task = self._spawn(
                 self._provider.receive(),
                 name="r4-caption-provider-receive",
             )
-            provider_task.add_done_callback(_consume_task)
             self._receive_task = provider_task
 
         try:
@@ -200,8 +238,12 @@ class R4CaptionSession:
         except asyncio.CancelledError:
             if not provider_task.done():
                 provider_task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await provider_task
+            deadline = asyncio.get_running_loop().time() + self._operation_timeout_s
+            await self._finish_task(
+                cast(asyncio.Task[object], provider_task),
+                deadline=deadline,
+                wait_before_cancel=False,
+            )
             raise
         finally:
             async with self._lock:
@@ -213,11 +255,10 @@ class R4CaptionSession:
         async with self._lock:
             if self._stop_task is None:
                 self._stopping = True
-                self._stop_task = asyncio.create_task(
+                self._stop_task = self._spawn(
                     self._stop_once(),
                     name="r4-caption-stop",
                 )
-                self._stop_task.add_done_callback(_consume_task)
             stop_task = self._stop_task
 
         cancelled = False
@@ -230,59 +271,135 @@ class R4CaptionSession:
             raise asyncio.CancelledError
 
     async def _stop_once(self) -> None:
+        deadline = asyncio.get_running_loop().time() + self._cleanup_timeout_s
         async with self._lock:
             start_task = self._start_task
             pump_task = self._pump_task
 
-        if start_task is not None and not start_task.done():
-            start_task.cancel()
-
         # This is the externally important order: no more microphone bytes can
         # enter the pump before the provider buffer is explicitly discarded.
-        with suppress(Exception):
-            await self._microphone.close()
+        await self._run_external(
+            self._microphone.close,
+            name="r4-caption-microphone-close",
+            deadline=deadline,
+        )
 
         if pump_task is not None:
-            if not pump_task.done():
-                done, _ = await asyncio.wait(
-                    (pump_task,),
-                    timeout=self._pump_drain_timeout_s,
-                )
-                if pump_task not in done:
-                    pump_task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await pump_task
-
-        provider_closed_while_opening = False
-        if start_task is not None and not start_task.done():
-            # A connector that does not respond to task cancellation still
-            # needs an explicit close to interrupt its handshake.
-            with suppress(Exception):
-                await self._provider.close()
-            provider_closed_while_opening = True
-        if start_task is not None and start_task is not asyncio.current_task():
-            with suppress(asyncio.CancelledError, Exception):
-                await start_task
+            await self._finish_task(
+                cast(asyncio.Task[object], pump_task),
+                deadline=deadline,
+                wait_before_cancel=True,
+                timeout_s=self._pump_drain_timeout_s,
+            )
 
         with suppress(Exception):
             self._segmenter.stop()
         if not self._clear_attempted:
             self._clear_attempted = True
-            with suppress(Exception):
-                await self._provider.send(AudioClear())
+            await self._run_external(
+                lambda: self._provider.send(AudioClear()),
+                name="r4-caption-provider-clear",
+                deadline=deadline,
+            )
 
         async with self._lock:
             receive_task = self._receive_task
-        if receive_task is not None and not receive_task.done():
-            receive_task.cancel()
         if receive_task is not None:
-            with suppress(asyncio.CancelledError, Exception):
-                await receive_task
+            await self._finish_task(
+                cast(asyncio.Task[object], receive_task),
+                deadline=deadline,
+                wait_before_cancel=False,
+            )
 
-        if not provider_closed_while_opening:
-            with suppress(Exception):
-                await self._provider.close()
+        # Closing the provider is what interrupts a handshake that deliberately
+        # absorbs task cancellation. The clear attempt above always comes first.
+        await self._run_external(
+            self._provider.close,
+            name="r4-caption-provider-close",
+            deadline=deadline,
+        )
+
+        if start_task is not None and start_task is not asyncio.current_task():
+            await self._finish_task(
+                cast(asyncio.Task[object], start_task),
+                deadline=deadline,
+                wait_before_cancel=False,
+            )
+
+        current = asyncio.current_task()
+        for task in tuple(self._owned_tasks):
+            if task is current or task.done():
+                continue
+            await self._finish_task(
+                task,
+                deadline=deadline,
+                wait_before_cancel=False,
+            )
 
         async with self._lock:
             self._started = False
             self._stopped = True
+
+    async def _run_external(
+        self,
+        operation: Callable[[], Awaitable[object]],
+        *,
+        name: str,
+        deadline: float,
+    ) -> None:
+        async def run() -> object:
+            return await operation()
+
+        task = self._spawn(run(), name=name)
+        await self._finish_task(
+            cast(asyncio.Task[object], task),
+            deadline=deadline,
+            wait_before_cancel=True,
+        )
+
+    async def _finish_task(
+        self,
+        task: asyncio.Task[object],
+        *,
+        deadline: float,
+        wait_before_cancel: bool,
+        timeout_s: float | None = None,
+    ) -> bool:
+        if task.done():
+            return True
+        loop = asyncio.get_running_loop()
+        available = max(0.0, deadline - loop.time())
+        operation_budget = min(
+            self._operation_timeout_s if timeout_s is None else timeout_s,
+            available,
+        )
+        operation_deadline = loop.time() + operation_budget
+
+        if (
+            wait_before_cancel
+            and operation_budget > 0
+            and await self._wait_until(task, operation_budget / 2)
+        ):
+            return True
+
+        if not task.done():
+            task.cancel()
+        first_reap = max(0.0, (operation_deadline - loop.time()) / 2)
+        if first_reap > 0 and await self._wait_until(task, first_reap):
+            return True
+
+        if not task.done():
+            task.cancel()
+        # A second cancellation reaps cooperative operations that intentionally
+        # defer the first cancellation. A coroutine that swallows every
+        # cancellation cannot be forcibly killed by asyncio; it remains tracked
+        # and its result is consumed if it eventually exits.
+        final_reap = max(0.0, operation_deadline - loop.time())
+        if final_reap > 0:
+            return await self._wait_until(task, final_reap)
+        return task.done()
+
+    @staticmethod
+    async def _wait_until(task: asyncio.Task[object], timeout_s: float) -> bool:
+        done, _ = await asyncio.wait((task,), timeout=timeout_s)
+        return task in done

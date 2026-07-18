@@ -77,6 +77,30 @@ class RecordingDisplay:
         self.close_calls += 1
 
 
+class GatedCaptionHub:
+    def __init__(self) -> None:
+        self.current: dict[str, object] | None = None
+        self._armed = False
+        self._blocked_once = False
+        self.patch_entered = asyncio.Event()
+        self.release_patch = asyncio.Event()
+
+    def arm_next_patch(self) -> None:
+        self._armed = True
+        self._blocked_once = False
+        self.patch_entered.clear()
+        self.release_patch.clear()
+
+    async def patch_sections(self, **sections: dict[str, object]) -> int:
+        captions = sections["captions"]
+        if self._armed and not self._blocked_once:
+            self._blocked_once = True
+            self.patch_entered.set()
+            await self.release_patch.wait()
+        self.current = captions
+        return 1
+
+
 async def wait_for_caption_status(hub: SensorHub, status: str) -> dict[str, object]:
     version, dashboard = await hub.snapshot()
     for _ in range(10):
@@ -613,8 +637,8 @@ async def test_display_failures_are_isolated_and_publicly_sanitized() -> None:
         display=display,
     )
 
-    await controller.startup()
-    listening = await controller.set_listening(True)
+    await asyncio.wait_for(controller.startup(), timeout=0.5)
+    listening = await asyncio.wait_for(controller.set_listening(True), timeout=0.5)
 
     assert listening.status == "listening"
     snapshot = await controller.current_snapshot()
@@ -626,6 +650,33 @@ async def test_display_failures_are_isolated_and_publicly_sanitized() -> None:
     await controller.report_display_error(None)
     assert (await controller.current_snapshot()).display_error is None
 
+    await controller.shutdown()
+
+
+@pytest.mark.anyio
+async def test_display_error_publication_cannot_be_overwritten_by_stale_snapshot() -> None:
+    hub = GatedCaptionHub()
+    controller = CaptionController(
+        hub=hub,
+        session_factory=lambda: FakeCaptionSession(),
+    )
+    await controller.startup()
+    stale = await controller.current_snapshot()
+    hub.arm_next_patch()
+
+    normal_publication = asyncio.create_task(controller._publish(stale))
+    await asyncio.wait_for(hub.patch_entered.wait(), timeout=0.5)
+    error_publication = asyncio.create_task(
+        controller.report_display_error("driver secret sk-do-not-publish")
+    )
+
+    hub.release_patch.set()
+    await asyncio.gather(normal_publication, error_publication)
+
+    snapshot = await controller.current_snapshot()
+    assert snapshot.display_error == "LCD display unavailable."
+    assert hub.current == snapshot.dashboard_state()
+    assert "sk-" not in str(hub.current)
     await controller.shutdown()
 
 

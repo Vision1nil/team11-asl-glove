@@ -6,8 +6,10 @@ from typing import Any
 
 import pytest
 import uvicorn
+from fastapi.testclient import TestClient
 
 from asl_glove.audio import AudioClear
+from asl_glove.captions import CaptionControllerError
 from asl_glove.hub import SensorHub
 from asl_glove.launcher import (
     CaptionFactories,
@@ -93,10 +95,28 @@ class LauncherDisplay:
         self.closed += 1
 
 
+class LauncherDisplaySink:
+    def __init__(self) -> None:
+        self.close_calls = 0
+
+    def show(self, frame: object) -> None:
+        del frame
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
 class FactoryRecorder:
-    def __init__(self, *, sink_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        sink_error: Exception | None = None,
+        worker_error: Exception | None = None,
+    ) -> None:
         self.calls: list[tuple[str, dict[str, object]]] = []
         self.sink_error = sink_error
+        self.worker_error = worker_error
+        self.sink = LauncherDisplaySink()
         self.display = LauncherDisplay()
         self.display_error_callback: Any = None
 
@@ -118,11 +138,11 @@ class FactoryRecorder:
 
         return R4CaptionSession(**kwargs)  # type: ignore[arg-type]
 
-    def display_sink(self, **kwargs: object) -> object:
+    def display_sink(self, **kwargs: object) -> LauncherDisplaySink:
         self.calls.append(("display_sink.factory", kwargs))
         if self.sink_error is not None:
             raise self.sink_error
-        return object()
+        return self.sink
 
     def display_worker(
         self,
@@ -132,6 +152,8 @@ class FactoryRecorder:
     ) -> LauncherDisplay:
         del sink
         self.calls.append(("display_worker.factory", {}))
+        if self.worker_error is not None:
+            raise self.worker_error
         self.display_error_callback = on_display_error
         return self.display
 
@@ -289,6 +311,18 @@ async def test_blank_key_keeps_dashboard_and_optional_lcd_available_without_audi
         "display_sink.factory",
         "display_worker.factory",
     ]
+
+    with pytest.raises(CaptionControllerError) as captured:
+        await controller.set_listening(True)
+
+    assert captured.value.code == "caption_api_key_missing"
+    assert captured.value.message == (
+        "OPENAI_API_KEY is required to start caption listening on this R4."
+    )
+    rejected = await controller.current_snapshot()
+    assert rejected.available is False
+    assert rejected.status == "not_listening"
+    assert rejected.enabled is False
     await controller.shutdown()
 
 
@@ -360,6 +394,30 @@ async def test_lcd_initialization_failure_is_generic_and_does_not_disable_listen
     assert listening.status == "listening"
     assert listening.display_error == "LCD display unavailable."
     await controller.shutdown()
+
+
+@pytest.mark.anyio
+async def test_lcd_worker_factory_failure_closes_sink_and_keeps_listening_available() -> None:
+    secret = "sk-worker-construction-secret"
+    recorder = FactoryRecorder(worker_error=RuntimeError(secret))
+    controller = build_caption_controller(
+        settings=caption_settings(LCD_ENABLED="true"),
+        hub=SensorHub(),
+        factories=recorder.factories(),
+    )
+    assert controller is not None
+
+    assert recorder.sink.close_calls == 1
+    started = await controller.startup()
+    listening = await controller.set_listening(True)
+
+    assert started.display_error == "LCD display unavailable."
+    assert listening.status == "listening"
+    assert listening.display_error == "LCD display unavailable."
+    assert secret not in repr(listening)
+    assert recorder.sink.close_calls == 1
+    await controller.shutdown()
+    assert recorder.sink.close_calls == 1
 
 
 @pytest.mark.anyio
@@ -439,3 +497,27 @@ def test_disabled_application_has_no_caption_controller_even_when_lcd_is_enabled
 
     assert app.state.caption_controller is None
     assert recorder.calls == []
+
+
+def test_blank_key_application_returns_safe_structured_configuration_error() -> None:
+    app = build_application(
+        demo=True,
+        environ={
+            "DATA_ROOT": "/tmp/asl-glove-test/recordings",
+            "MODEL_ROOT": "/tmp/asl-glove-test/models",
+            "CAPTION_SERVICE_ENABLED": "true",
+            "OPENAI_API_KEY": "",
+        },
+    )
+
+    with TestClient(app) as client:
+        response = client.put("/api/captions/listening", json={"enabled": True})
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": {
+            "code": "caption_api_key_missing",
+            "message": "OPENAI_API_KEY is required to start caption listening on this R4.",
+        }
+    }
+    assert "sk-" not in response.text
