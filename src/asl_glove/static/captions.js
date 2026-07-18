@@ -1,7 +1,8 @@
 "use strict";
 
-// Leave margin above the backend's 10-second readiness and 14-second cleanup bounds.
-const REQUEST_TIMEOUT_MS = 18000;
+// Leave margin above sequential 10-second connect and session-readiness waits,
+// as well as the backend's 14-second stop cleanup bound.
+const REQUEST_TIMEOUT_MS = 24000;
 const WS_CONFIRM_TIMEOUT_MS = 4000;
 const RECONNECT_INITIAL_MS = 400;
 const RECONNECT_MAX_MS = 5000;

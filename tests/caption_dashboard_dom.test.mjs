@@ -525,7 +525,7 @@ async function testPutTimeoutAbortsAndAlsoReconcilesFromWebSocket() {
   }));
 
   environment.elements.control.dispatch("click");
-  environment.runTimer(18000);
+  environment.runTimer(24000);
   await flushPromises();
   assert.equal(aborted, true);
   assert.equal(firstSocket.readyState, firstSocket.constructor.CLOSED);
@@ -568,7 +568,7 @@ async function testUnloadClearsTimersAndAbortsAnActivePut() {
   }));
 
   environment.elements.control.dispatch("click");
-  assert.ok(environment.timerDelays().includes(18000));
+  assert.ok(environment.timerDelays().includes(24000));
   environment.unload();
   await flushPromises();
 

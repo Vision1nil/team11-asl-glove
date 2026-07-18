@@ -246,7 +246,7 @@ def test_caption_javascript_requests_exact_state_but_renders_websocket_state() -
     assert "requestInFlight" in javascript
     assert "latestCaptions.enabled" in javascript
     assert "AbortController" in javascript
-    assert "const REQUEST_TIMEOUT_MS = 18000;" in javascript
+    assert "const REQUEST_TIMEOUT_MS = 24000;" in javascript
     assert "const WS_CONFIRM_TIMEOUT_MS = 4000;" in javascript
 
 
