@@ -613,8 +613,13 @@ def test_guide_installs_official_blinka_in_a_fresh_verified_environment() -> Non
     assert ".venv/bin/python -m pip show RPi.GPIO" in guide
     assert "/usr/lib/python3/dist-packages/RPi/GPIO/__init__.py" in guide
     assert 'GPIO.VERSION == "0.7.2"' in guide
-    assert ".venv/bin/python -m pip check" in guide
-    assert "No broken requirements found." in guide
+    assert ".venv/bin/python -m pip check" not in guide
+    assert "Send2Trash 1.8.1b0" in guide
+    assert 'sys-platform (=="darwin")' in guide
+    assert "inherited from Bookworm" in guide
+    assert "Do not downgrade pip" in guide
+    assert "Do not install another Send2Trash" in guide
+    assert "targeted checks above" in guide
     assert "pip uninstall -y RPi.GPIO" not in guide
     assert "resolver metadata mismatch" not in guide
     assert "observes SPI and stable serial paths" in prose

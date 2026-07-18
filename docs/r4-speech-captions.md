@@ -139,14 +139,23 @@ print(GPIO.VERSION)
 assert GPIO.__file__ == "/usr/lib/python3/dist-packages/RPi/GPIO/__init__.py"
 assert GPIO.VERSION == "0.7.2"
 PY
-
-.venv/bin/python -m pip check
 ```
 
 `pip show rpi-lgpio` must report the Bookworm package, `pip show RPi.GPIO` must
 be absent, and the import must resolve to
 `/usr/lib/python3/dist-packages/RPi/GPIO/__init__.py` with compatibility version
-`0.7.2`. Finally, `pip check` must print `No broken requirements found.`
+`0.7.2`.
+
+Do not use `pip check` as the acceptance gate in this
+`--system-site-packages` environment. Modern pip also reads OS package
+metadata, and the `Send2Trash 1.8.1b0` distribution inherited from Bookworm
+contains the legacy invalid optional requirement
+`sys-platform (=="darwin")`. Pip 25 and 26 therefore stop on that unrelated
+parser error. [Pip 24.1 removed support for legacy dependency
+specifiers](https://pip.pypa.io/en/stable/news/#v24-1b1). Do not downgrade pip
+to hide the error. Do not install another Send2Trash copy merely to shadow the
+OS package. Use the targeted checks above, then require the hardware preflight
+below to pass its Blinka metadata and GPIO compatibility checks.
 
 The display package follows Adafruit's Raspberry Pi/CircuitPython approach:
 
