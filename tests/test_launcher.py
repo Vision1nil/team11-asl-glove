@@ -254,9 +254,10 @@ def test_model_dependencies_match_reproducible_r4_constraints() -> None:
     } == expected_pins
 
 
-def test_uvicorn_selects_a_real_websocket_protocol() -> None:
+def test_uvicorn_selects_a_real_websocket_protocol(tmp_path: Path) -> None:
     config = uvicorn.Config(
         build_application(
+            env_path=tmp_path / ".env",
             demo=True,
             environ={
                 "DATA_ROOT": "/tmp/asl-glove-test/recordings",
@@ -473,10 +474,13 @@ async def test_display_worker_callback_reports_only_a_generic_safe_error() -> No
     await controller.shutdown()
 
 
-def test_build_application_shares_one_explicit_hub_with_caption_controller() -> None:
+def test_build_application_shares_one_explicit_hub_with_caption_controller(
+    tmp_path: Path,
+) -> None:
     recorder = FactoryRecorder()
 
     app = build_application(
+        env_path=tmp_path / ".env",
         demo=True,
         environ={
             "DATA_ROOT": "/tmp/asl-glove-test/recordings",
@@ -495,10 +499,13 @@ def test_build_application_shares_one_explicit_hub_with_caption_controller() -> 
     )
 
 
-def test_demo_changes_only_sensor_source_and_keeps_real_audio_configuration_lazy() -> None:
+def test_demo_changes_only_sensor_source_and_keeps_real_audio_configuration_lazy(
+    tmp_path: Path,
+) -> None:
     recorder = FactoryRecorder()
 
     app = build_application(
+        env_path=tmp_path / ".env",
         demo=True,
         environ={
             "DATA_ROOT": "/tmp/asl-glove-test/recordings",
@@ -515,10 +522,13 @@ def test_demo_changes_only_sensor_source_and_keeps_real_audio_configuration_lazy
     assert recorder.calls == []
 
 
-def test_disabled_application_has_no_caption_controller_even_when_lcd_is_enabled() -> None:
+def test_disabled_application_has_no_caption_controller_even_when_lcd_is_enabled(
+    tmp_path: Path,
+) -> None:
     recorder = FactoryRecorder()
 
     app = build_application(
+        env_path=tmp_path / ".env",
         demo=True,
         environ={
             "DATA_ROOT": "/tmp/asl-glove-test/recordings",
@@ -533,8 +543,11 @@ def test_disabled_application_has_no_caption_controller_even_when_lcd_is_enabled
     assert recorder.calls == []
 
 
-def test_blank_key_application_returns_safe_structured_configuration_error() -> None:
+def test_blank_key_application_returns_safe_structured_configuration_error(
+    tmp_path: Path,
+) -> None:
     app = build_application(
+        env_path=tmp_path / ".env",
         demo=True,
         environ={
             "DATA_ROOT": "/tmp/asl-glove-test/recordings",
