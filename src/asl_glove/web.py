@@ -29,6 +29,36 @@ class TrainingCaptureRequest(BaseModel):
     label: Literal["A", "B", "C"]
 
 
+class CreateDatasetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    display_name: str
+
+
+class ActivateDatasetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    dataset_id: str
+
+
+class ActivateModelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    model_id: str
+
+
+class DeleteModelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    confirmation_model_id: str
+
+
+class DeleteDatasetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    confirmation_display_name: str
+
+
 def create_app(
     *,
     hub: SensorHub | None = None,
@@ -38,6 +68,7 @@ def create_app(
     workflow: WorkflowCoordinator | None = None,
     data_root: str | Path | None = None,
     model_root: str | Path | None = None,
+    dataset_root: str | Path | None = None,
 ) -> FastAPI:
     sensor_hub = hub if hub is not None else SensorHub()
     sensor_packets = packet_feed if packet_feed is not None else PacketFeed()
@@ -51,6 +82,7 @@ def create_app(
             capture=CaptureController(sensor_packets, sensor_hub),
             data_root=data_root,
             model_root=model_root,
+            dataset_root=dataset_root,
         )
 
     @asynccontextmanager
@@ -110,8 +142,16 @@ def create_app(
     def workflow_http_error(exc: WorkflowError) -> HTTPException:
         if exc.code in {"workflow_busy", "session_mismatch"}:
             status_code = http_status.HTTP_409_CONFLICT
-        elif exc.code == "invalid_label":
+        elif exc.code in {
+            "invalid_label",
+            "invalid_dataset_id",
+            "invalid_display_name",
+            "invalid_model_id",
+            "confirmation_mismatch",
+        }:
             status_code = http_status.HTTP_422_UNPROCESSABLE_CONTENT
+        elif exc.code in {"dataset_not_found", "saved_model_not_found"}:
+            status_code = http_status.HTTP_404_NOT_FOUND
         else:
             status_code = http_status.HTTP_503_SERVICE_UNAVAILABLE
         detail: dict[str, object] = {"code": exc.code, "message": str(exc)}
@@ -122,6 +162,29 @@ def create_app(
     @app.get("/api/dataset")
     async def dataset() -> dict[str, object]:
         return configured_workflow().dataset_payload()
+
+    @app.get("/api/datasets")
+    async def datasets() -> dict[str, object]:
+        try:
+            return configured_workflow().datasets_payload()
+        except WorkflowError as exc:
+            raise workflow_http_error(exc) from exc
+
+    @app.post("/api/datasets", status_code=http_status.HTTP_201_CREATED)
+    async def create_named_dataset(request: CreateDatasetRequest) -> dict[str, object]:
+        try:
+            return await configured_workflow().create_named_dataset(request.display_name)
+        except WorkflowError as exc:
+            raise workflow_http_error(exc) from exc
+
+    @app.put("/api/datasets/active")
+    async def activate_named_dataset(
+        request: ActivateDatasetRequest,
+    ) -> dict[str, object]:
+        try:
+            return await configured_workflow().activate_named_dataset(request.dataset_id)
+        except WorkflowError as exc:
+            raise workflow_http_error(exc) from exc
 
     @app.post("/api/sessions", status_code=http_status.HTTP_201_CREATED)
     async def create_session() -> dict[str, str]:
@@ -153,6 +216,46 @@ def create_app(
     @app.get("/api/model")
     async def model() -> dict[str, object]:
         return configured_workflow().model_payload()
+
+    @app.get("/api/models")
+    async def models() -> dict[str, object]:
+        try:
+            return configured_workflow().models_payload()
+        except WorkflowError as exc:
+            raise workflow_http_error(exc) from exc
+
+    @app.put("/api/models/active")
+    async def activate_saved_model(request: ActivateModelRequest) -> dict[str, object]:
+        try:
+            return await configured_workflow().activate_saved_model(request.model_id)
+        except WorkflowError as exc:
+            raise workflow_http_error(exc) from exc
+
+    @app.delete("/api/models/{model_id}")
+    async def delete_saved_model(
+        model_id: str,
+        request: DeleteModelRequest,
+    ) -> dict[str, str]:
+        try:
+            return await configured_workflow().delete_saved_model(
+                model_id,
+                request.confirmation_model_id,
+            )
+        except WorkflowError as exc:
+            raise workflow_http_error(exc) from exc
+
+    @app.delete("/api/datasets/{dataset_id}")
+    async def delete_named_dataset(
+        dataset_id: str,
+        request: DeleteDatasetRequest,
+    ) -> dict[str, object]:
+        try:
+            return await configured_workflow().delete_named_dataset(
+                dataset_id,
+                request.confirmation_display_name,
+            )
+        except WorkflowError as exc:
+            raise workflow_http_error(exc) from exc
 
     @app.post("/api/captures/prediction", status_code=http_status.HTTP_202_ACCEPTED)
     async def capture_prediction() -> dict[str, str]:

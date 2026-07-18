@@ -10,6 +10,12 @@ from pathlib import Path
 
 import joblib
 import pytest
+from legacy_runtime_fixtures import (
+    build_legacy_runtime,
+    load_legacy_expectations,
+    mutate_referenced_recording,
+    remove_referenced_recording,
+)
 from sklearn.ensemble import RandomForestClassifier
 
 import asl_glove.model_artifacts as artifacts_module
@@ -24,7 +30,12 @@ from asl_glove.model_artifacts import (
     load_current_model,
     publish_model,
 )
-from asl_glove.modeling import PREDICTION_CONFIDENCE_THRESHOLD, TrainingResult, train_model
+from asl_glove.modeling import (
+    PREDICTION_CONFIDENCE_THRESHOLD,
+    TrainingResult,
+    predict_window,
+    train_model,
+)
 from asl_glove.protocol import SensorPacket
 from asl_glove.recordings import Recording, save_recording
 
@@ -686,3 +697,75 @@ def test_missing_stale_and_incompatible_models_have_metadata_only_statuses(
         "incompatible",
         "model_incompatible",
     )
+
+
+def test_legacy_v1_active_model_pins_nested_recording_sets_status_and_prediction(
+    tmp_path: Path,
+) -> None:
+    runtime = build_legacy_runtime(tmp_path / "legacy-runtime")
+    expected = load_legacy_expectations()
+    catalog = scan_dataset(runtime.recording_root)
+    pointer = json.loads((runtime.model_root / "current.json").read_text(encoding="utf-8"))
+    manifest = json.loads(
+        (runtime.model_root / pointer["model_id"] / "manifest.json").read_text(encoding="utf-8")
+    )
+
+    assert pointer["artifact_schema_version"] == 1
+    assert pointer["model_id"] == expected["model"]["model_id"]
+    assert manifest["artifact_schema_version"] == 1
+    assert manifest["dataset"]["recording_ids"] == expected["model"]["recording_ids"]
+    assert manifest["split"]["train_ids"] == expected["model"]["train_ids"]
+    assert manifest["split"]["holdout_ids"] == expected["model"]["holdout_ids"]
+
+    status = inspect_current_model(
+        runtime.model_root,
+        catalog,
+        LEAN_FULL_RANGE_ADC_PROFILE,
+    )
+    assert [status.status, status.code, status.model_id, status.stale] == expected["model"][
+        "ready_status"
+    ]
+
+    loaded = load_current_model(
+        runtime.model_root,
+        catalog,
+        LEAN_FULL_RANGE_ADC_PROFILE,
+    )
+    prediction = predict_window(
+        loaded.model,
+        runtime.prediction_packets,
+        LEAN_FULL_RANGE_ADC_PROFILE,
+    )
+    assert prediction.label == expected["prediction"]["label"]
+    assert prediction.best_label == expected["prediction"]["best_label"]
+    assert prediction.confidence == pytest.approx(
+        expected["prediction"]["confidence"], rel=0, abs=1e-15
+    )
+    assert prediction.probability_map == pytest.approx(
+        expected["prediction"]["probabilities"], rel=0, abs=1e-15
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "fingerprint_key"),
+    (("missing", "missing_recording"), ("mutated", "mutated_recording")),
+)
+def test_legacy_v1_model_rejects_a_missing_or_mutated_referenced_recording(
+    tmp_path: Path,
+    change: str,
+    fingerprint_key: str,
+) -> None:
+    runtime = build_legacy_runtime(tmp_path / "legacy-runtime")
+    expected = load_legacy_expectations()
+    if change == "missing":
+        remove_referenced_recording(runtime)
+    else:
+        mutate_referenced_recording(runtime)
+    catalog = scan_dataset(runtime.recording_root)
+
+    assert catalog.fingerprint == expected["fingerprints"][fingerprint_key]
+    status = inspect_current_model(runtime.model_root, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+    assert (status.status, status.code, status.stale) == ("stale", "model_stale", True)
+    with pytest.raises(ModelArtifactError) as blocked:
+        load_current_model(runtime.model_root, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+    assert blocked.value.code == "model_stale"

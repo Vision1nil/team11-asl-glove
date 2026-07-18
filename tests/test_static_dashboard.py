@@ -187,3 +187,53 @@ def test_training_and_prediction_pages_are_offline_accessible_and_responsive() -
     assert ":focus-visible" in css
     assert "@media (max-width:" in css
     assert "prefers-reduced-motion" in css
+
+
+def test_training_page_exposes_real_dataset_and_saved_model_management() -> None:
+    html = read_asset("train.html")
+    javascript = read_asset("train.js")
+
+    for element_id in (
+        "dataset-selector",
+        "active-dataset-name",
+        "active-dataset-revision",
+        "new-dataset-name",
+        "create-dataset-button",
+        "use-dataset-button",
+        "delete-dataset-button",
+        "saved-models-list",
+        "model-selector",
+        "use-model-button",
+        "delete-model-button",
+        "management-message",
+    ):
+        assert f'id="{element_id}"' in html
+
+    for endpoint in (
+        'requestJson("/api/datasets"',
+        'requestJson("/api/models"',
+        'requestJson("/api/datasets/active"',
+        'requestJson("/api/models/active"',
+    ):
+        assert endpoint in javascript
+    assert 'method: "DELETE"' in javascript
+    assert "window.confirm" not in javascript
+    assert "confirmation_display_name" in javascript
+    assert "confirmation_model_id" in javascript
+
+
+def test_prediction_page_can_explicitly_switch_saved_models() -> None:
+    html = read_asset("predict.html")
+    javascript = read_asset("predict.js")
+
+    for element_id in (
+        "prediction-model-selector",
+        "prediction-use-model-button",
+        "prediction-refresh-models-button",
+        "prediction-model-management-message",
+    ):
+        assert f'id="{element_id}"' in html
+
+    assert 'requestJson("/api/models"' in javascript
+    assert 'requestJson("/api/models/active"' in javascript
+    assert "model_id" in javascript

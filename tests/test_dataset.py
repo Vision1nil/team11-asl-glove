@@ -6,10 +6,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from legacy_runtime_fixtures import build_legacy_runtime, load_legacy_expectations
 
 import asl_glove.dataset as dataset_module
 from asl_glove.dataset import DatasetCatalogError, scan_dataset
-from asl_glove.features import LEAN_FULL_RANGE_ADC_PROFILE, FeatureError
+from asl_glove.features import FEATURE_NAMES, LEAN_FULL_RANGE_ADC_PROFILE, FeatureError
 from asl_glove.protocol import SensorPacket
 from asl_glove.recordings import Recording, save_recording
 
@@ -248,3 +249,122 @@ def test_fingerprint_is_semantic_order_independent_and_changes_with_valid_raw_da
 
     shutil.rmtree(first / "rec-c")
     assert scan_dataset(first).fingerprint == changed
+
+
+def test_legacy_runtime_pins_all_recording_fingerprint_and_feature_contract(
+    tmp_path: Path,
+) -> None:
+    runtime = build_legacy_runtime(tmp_path / "legacy-runtime")
+    expected = load_legacy_expectations()
+    catalog = scan_dataset(runtime.recording_root)
+
+    assert catalog.fingerprint == expected["fingerprints"]["all_recordings"]
+    assert list(FEATURE_NAMES) == expected["feature_names"]
+    assert len(FEATURE_NAMES) == expected["feature_count"] == 10
+
+    features_by_id = {
+        item.recording.recording_id: item.features.values for item in catalog.recordings
+    }
+    for recording_id, expected_values in expected["feature_values"].items():
+        assert features_by_id[recording_id] == pytest.approx(expected_values, rel=0, abs=1e-15)
+
+
+def test_scoped_scanner_loads_exact_ids_with_compatible_deterministic_fingerprint(
+    tmp_path: Path,
+) -> None:
+    save(tmp_path, "rec-c", "C", offset=30)
+    save(tmp_path, "rec-a", "A", offset=10)
+    save(tmp_path, "rec-b", "B", offset=20)
+
+    full = scan_dataset(tmp_path)
+    selected_all = dataset_module.scan_recording_ids(
+        tmp_path,
+        ("rec-c", "rec-a", "rec-b"),
+    )
+    selected_subset = dataset_module.scan_recording_ids(tmp_path, ("rec-c", "rec-a"))
+
+    assert selected_all == full
+    assert tuple(item.recording.recording_id for item in selected_subset.recordings) == (
+        "rec-a",
+        "rec-c",
+    )
+    assert selected_subset.counts == {"A": 1, "B": 0, "C": 1}
+
+    original_subset_fingerprint = selected_subset.fingerprint
+    save(tmp_path, "rec-unrelated", "B", offset=90)
+
+    assert (
+        dataset_module.scan_recording_ids(tmp_path, ("rec-a", "rec-c")).fingerprint
+        == original_subset_fingerprint
+    )
+
+
+def test_scoped_scanner_rejects_duplicate_unsafe_missing_and_symlink_ids(
+    tmp_path: Path,
+) -> None:
+    data_root = tmp_path / "recordings"
+    save(data_root, "rec-a", "A")
+    save(tmp_path, "rec-outside", "B")
+    (data_root / "rec-link").symlink_to(
+        data_root / "rec-a",
+        target_is_directory=True,
+    )
+
+    catalog = dataset_module.scan_recording_ids(
+        data_root,
+        (
+            "rec-a",
+            "rec-a",
+            "../rec-outside",
+            "/absolute-recording",
+            "rec-missing",
+            "rec-link",
+        ),
+    )
+
+    assert tuple(item.recording.recording_id for item in catalog.recordings) == ("rec-a",)
+    assert [(issue.path, issue.code) for issue in catalog.issues] == sorted(
+        [
+            ("../rec-outside", "invalid_recording_id"),
+            ("/absolute-recording", "invalid_recording_id"),
+            ("rec-a", "duplicate_recording_id"),
+            ("rec-link", "symlink"),
+            ("rec-missing", "missing_recording"),
+        ]
+    )
+
+
+def test_scoped_scanner_reports_each_referenced_recording_validation_failure(
+    tmp_path: Path,
+) -> None:
+    save(tmp_path, "rec-valid", "A")
+    save(tmp_path, "rec-unknown", "D")
+    save(
+        tmp_path,
+        "rec-calibration",
+        "B",
+        calibration_id="different-calibration",
+    )
+    save(tmp_path, "rec-short", "C", sample_count=29)
+    corrupt = tmp_path / "rec-corrupt"
+    corrupt.mkdir()
+    (corrupt / "metadata.json").write_text("{not-json", encoding="utf-8")
+
+    requested = (
+        "rec-short",
+        "rec-valid",
+        "rec-corrupt",
+        "rec-unknown",
+        "rec-calibration",
+    )
+    first = dataset_module.scan_recording_ids(tmp_path, requested)
+    second = dataset_module.scan_recording_ids(tmp_path, tuple(reversed(requested)))
+
+    assert first == second
+    assert tuple(item.recording.recording_id for item in first.recordings) == ("rec-valid",)
+    assert [(issue.path, issue.code) for issue in first.issues] == [
+        ("rec-calibration", "calibration_mismatch"),
+        ("rec-corrupt", "invalid_recording"),
+        ("rec-short", "sample_count"),
+        ("rec-unknown", "unknown_label"),
+    ]

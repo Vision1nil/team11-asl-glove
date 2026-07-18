@@ -23,10 +23,15 @@ const elements = {
   probabilityC: document.querySelector("#probability-c"),
   error: document.querySelector("#prediction-error"),
   linkStatus: document.querySelector("#predict-link-status"),
+  modelSelector: document.querySelector("#prediction-model-selector"),
+  useModel: document.querySelector("#prediction-use-model-button"),
+  refreshModels: document.querySelector("#prediction-refresh-models-button"),
+  modelManagementMessage: document.querySelector("#prediction-model-management-message"),
 };
 
 let latestState = {};
 let requestPending = false;
+let savedModels = [];
 
 function setError(message = "") {
   elements.error.hidden = !message;
@@ -98,6 +103,11 @@ function render(state) {
 
   const busy = workflow.active || requestPending;
   elements.button.disabled = busy || !source.live || !model.ready;
+  const selected = savedModels.find((item) => item.model_id === elements.modelSelector.value);
+  elements.modelSelector.disabled = busy || savedModels.length === 0;
+  elements.useModel.disabled =
+    busy || !selected || selected.active || !selected.activation_allowed;
+  elements.refreshModels.disabled = busy;
   if (busy) text(elements.readiness, phaseLabel(workflow.phase));
   else if (!source.live) text(elements.readiness, "Connect the ESP32 sensor stream");
   else if (!model.ready) text(elements.readiness, "Train a model before predicting");
@@ -107,6 +117,61 @@ function render(state) {
     setError(workflow.message || "Prediction stopped. Check the glove connection and try again.");
   } else if (["running", "success"].includes(workflow.status)) {
     setError();
+  }
+}
+
+function renderModelOptions(activeModelId = null) {
+  const previous = activeModelId || elements.modelSelector.value;
+  elements.modelSelector.replaceChildren(
+    ...savedModels.map((model) => {
+      const option = document.createElement("option");
+      option.value = model.model_id;
+      option.textContent = `${model.model_id}${model.active ? " · ACTIVE" : ""}`;
+      return option;
+    }),
+  );
+  if (savedModels.some((model) => model.model_id === previous)) {
+    elements.modelSelector.value = previous;
+  }
+  text(
+    elements.modelManagementMessage,
+    savedModels.length ? `${savedModels.length} saved models available` : "No saved models",
+  );
+  render(latestState);
+}
+
+async function loadSavedModels() {
+  try {
+    const catalog = await requestJson("/api/models");
+    savedModels = Array.isArray(catalog.models) ? catalog.models : [];
+    renderModelOptions(catalog.active_model_id);
+  } catch (error) {
+    text(
+      elements.modelManagementMessage,
+      error.message || "Saved models could not be loaded",
+    );
+  }
+}
+
+async function activateSelectedModel() {
+  const selected = savedModels.find(
+    (model) => model.model_id === elements.modelSelector.value,
+  );
+  if (!selected) return;
+  requestPending = true;
+  render(latestState);
+  try {
+    await requestJson("/api/models/active", {
+      method: "PUT",
+      body: { model_id: selected.model_id },
+    });
+    await loadSavedModels();
+    text(elements.modelManagementMessage, `${selected.model_id} is active`);
+  } catch (error) {
+    setError(error.message || "The saved model could not be activated.");
+  } finally {
+    requestPending = false;
+    render(latestState);
   }
 }
 
@@ -125,9 +190,13 @@ async function predictGesture() {
 }
 
 elements.button.addEventListener("click", predictGesture);
+elements.modelSelector.addEventListener("change", () => render(latestState));
+elements.useModel.addEventListener("click", activateSelectedModel);
+elements.refreshModels.addEventListener("click", loadSavedModels);
 dashboard.subscribe(render, ({ link, message }) => {
   text(elements.linkStatus, message);
   document.body.dataset.dashboardLink = link;
 });
 render({});
 dashboard.connect();
+loadSavedModels();

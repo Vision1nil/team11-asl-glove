@@ -1,0 +1,12 @@
+[Unit]
+Description=Team 11 ASL glove dashboard
+
+[Service]
+Type=simple
+WorkingDirectory=/home/team11/asl-glove
+ExecStart=/home/team11/asl-glove/.venv/bin/python /home/team11/asl-glove/scripts/run_dashboard.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

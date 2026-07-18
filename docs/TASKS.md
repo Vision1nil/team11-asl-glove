@@ -67,6 +67,12 @@ This board is ordered by dependency. A checked software task still requires the 
 - [x] Save models behind an owned-path manifest, compatibility checks, and SHA-256 verification.
 - [x] Mark a model stale when the dataset changes and require explicit retraining.
 - [x] Implement separate `/train` and `/predict` interfaces over one server-owned serial connection.
+- [x] Add immutable named datasets with explicit create/select behavior.
+- [x] Bind sessions and captures to the active dataset revision.
+- [x] List and activate saved models against their exact historical dataset revision.
+- [x] Add exact-confirmation deletion for saved models and dataset cascades.
+- [x] Add offline-first Train and Predict management controls.
+- [x] Add an idempotent legacy A/B/C migration with dry-run mode.
 - [ ] Verify exact ESP32 pins, flex-sensor divider safety, and independent movement.
 - [ ] Collect at least five real recordings for each of A, B, and C.
 - [ ] Train the first real model and review its held-out recording metrics.

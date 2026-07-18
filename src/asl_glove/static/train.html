@@ -42,6 +42,99 @@
           <p>One label. One steady hold. Thirty readings saved as one recording.</p>
         </div>
 
+        <section class="management-workspace" aria-labelledby="workspace-title">
+          <header class="management-heading">
+            <div>
+              <p class="section-index">DATA WORKSPACE</p>
+              <h2 id="workspace-title">Choose where this run belongs</h2>
+            </div>
+            <p id="management-message" class="quiet-status" aria-live="polite">
+              Loading datasets and saved models
+            </p>
+          </header>
+
+          <div class="management-columns">
+            <section class="management-column" aria-labelledby="dataset-manager-title">
+              <div class="active-record">
+                <span>Active dataset</span>
+                <strong id="active-dataset-name">Loading</strong>
+                <small id="active-dataset-revision">—</small>
+              </div>
+              <label for="dataset-selector" id="dataset-manager-title">Saved datasets</label>
+              <select id="dataset-selector"></select>
+              <div class="management-actions">
+                <button class="button-secondary" type="button" id="use-dataset-button">
+                  Use dataset
+                </button>
+                <button class="button-danger" type="button" id="delete-dataset-button">
+                  Delete dataset
+                </button>
+              </div>
+              <div class="new-record-form">
+                <label for="new-dataset-name">Start a fresh dataset</label>
+                <div>
+                  <input
+                    id="new-dataset-name"
+                    type="text"
+                    maxlength="80"
+                    autocomplete="off"
+                    placeholder="Example: Friday glove run"
+                  />
+                  <button class="button-secondary" type="button" id="create-dataset-button">
+                    Create
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section class="management-column" aria-labelledby="model-manager-title">
+              <div class="active-record">
+                <span>Active model</span>
+                <strong id="active-model-name">No active model</strong>
+                <small>Selection does not activate automatically.</small>
+              </div>
+              <label for="model-selector" id="model-manager-title">Saved models</label>
+              <select id="model-selector"></select>
+              <div class="management-actions">
+                <button class="button-secondary" type="button" id="use-model-button">
+                  Use model
+                </button>
+                <button class="button-danger" type="button" id="delete-model-button">
+                  Delete model
+                </button>
+              </div>
+              <div id="saved-models-list" class="saved-model-summary">
+                No saved models found.
+              </div>
+            </section>
+          </div>
+
+          <section
+            class="confirmation-panel"
+            id="delete-confirmation"
+            aria-labelledby="delete-confirmation-title"
+            hidden
+          >
+            <div>
+              <p class="section-index">PERMANENT DELETION</p>
+              <h3 id="delete-confirmation-title">Confirm deletion</h3>
+              <p id="delete-confirmation-copy"></p>
+            </div>
+            <label for="delete-confirmation-input" id="delete-confirmation-label">
+              Type the exact value
+            </label>
+            <input id="delete-confirmation-input" type="text" autocomplete="off" />
+            <div class="management-actions">
+              <button class="button-danger" type="button" id="confirm-delete-button" disabled>
+                Delete permanently
+              </button>
+              <button class="button-secondary" type="button" id="cancel-delete-button">
+                Cancel
+              </button>
+            </div>
+          </section>
+        </section>
+
         <section class="session-strip" aria-labelledby="session-title">
           <div>
             <p class="field-kicker" id="session-title">Current session</p>
