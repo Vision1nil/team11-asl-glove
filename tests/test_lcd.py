@@ -142,6 +142,23 @@ def test_listening_layout_reserves_a_visually_separate_partial_region() -> None:
     assert all(line.region == "partial" for line in layout.partial_lines)
 
 
+def test_negative_font_bearings_do_not_escape_reserved_caption_regions() -> None:
+    renderer = CaptionFrameRenderer()
+
+    layout = renderer.layout(
+        view(
+            "listening",
+            finalized=("jazz",),
+            partial="jazz",
+        )
+    )
+
+    assert layout.finalized_lines
+    assert layout.partial_lines
+    assert all(renderer.finalized_region.contains(line.box) for line in layout.finalized_lines)
+    assert all(renderer.partial_region.contains(line.box) for line in layout.partial_lines)
+
+
 def test_long_final_and_partial_text_never_overflows_any_frame_edge() -> None:
     renderer = CaptionFrameRenderer()
     long_word = "supercalifragilisticexpialidocious" * 20

@@ -200,7 +200,13 @@ class CaptionFrameRenderer:
 
     def measure_text(self, text: str, *, font_role: FontRole = "body") -> float:
         """Measure text in rendered pixels using Pillow's shaping metrics."""
-        return self._draw.textlength(text, font=self._fonts[font_role])
+        box = self._draw.textbbox(
+            (0, 0),
+            text,
+            font=self._fonts[font_role],
+            anchor="lt",
+        )
+        return float(box[2] - box[0])
 
     def wrap_text(
         self,
@@ -460,15 +466,24 @@ class CaptionFrameRenderer:
         font_role: FontRole,
         color: tuple[int, int, int],
     ) -> CaptionTextLine:
-        box = self._draw.textbbox(
-            (x, y),
+        font = self._fonts[font_role]
+        relative_box = self._draw.textbbox(
+            (0, 0),
             text,
-            font=self._fonts[font_role],
+            font=font,
+            anchor="lt",
+        )
+        draw_x = x - relative_box[0]
+        draw_y = y - relative_box[1]
+        box = self._draw.textbbox(
+            (draw_x, draw_y),
+            text,
+            font=font,
             anchor="lt",
         )
         return CaptionTextLine(
             text=text,
-            position=(x, y),
+            position=(draw_x, draw_y),
             box=box,
             region=region,
             font_role=font_role,
