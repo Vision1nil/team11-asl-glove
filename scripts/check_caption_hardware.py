@@ -13,6 +13,8 @@ import time
 from array import array
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from importlib import metadata as importlib_metadata
+from importlib import util as importlib_util
 from pathlib import Path
 from typing import Literal
 
@@ -23,6 +25,7 @@ from asl_glove.settings import Settings, SettingsError, load_env_file
 R4_MODEL_MARKER = "Raspberry Pi 4 Model B"
 R4_MODEL_PATH = Path("/proc/device-tree/model")
 SPI_DEVICE_PATH = Path("/dev/spidev0.0")
+BOOKWORM_GPIO_MODULE = "/usr/lib/python3/dist-packages/RPi/GPIO/__init__.py"
 MAX_CAPTURE_SECONDS = 10.0
 MAX_LCD_HOLD_SECONDS = 30.0
 
@@ -30,6 +33,8 @@ CheckStatus = Literal["PASS", "WARN", "FAIL", "SKIP"]
 CommandRunner = Callable[..., subprocess.CompletedProcess[object]]
 SinkFactory = Callable[..., DisplaySink]
 RendererFactory = Callable[[], CaptionFrameRenderer]
+DistributionLookup = Callable[[str], str | None]
+ModuleOriginLookup = Callable[[str], str | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,12 +126,77 @@ def _audio_device_names(listing: str) -> set[str]:
     return {line.strip() for line in listing.splitlines() if line.strip() and not line[0].isspace()}
 
 
+def _distribution_version(name: str) -> str | None:
+    try:
+        return importlib_metadata.version(name)
+    except importlib_metadata.PackageNotFoundError:
+        return None
+
+
+def _module_origin(name: str) -> str | None:
+    try:
+        specification = importlib_util.find_spec(name)
+    except (AttributeError, ImportError, ModuleNotFoundError, ValueError):
+        return None
+    if specification is None or not isinstance(specification.origin, str):
+        return None
+    return specification.origin
+
+
+def _gpio_compatibility_result(
+    settings: Settings,
+    *,
+    distribution_lookup: DistributionLookup,
+    module_origin_lookup: ModuleOriginLookup,
+) -> CheckResult:
+    classic_version = distribution_lookup("RPi.GPIO")
+    if classic_version is not None:
+        return CheckResult(
+            "FAIL",
+            "GPIO compatibility",
+            f"classic RPi.GPIO {classic_version} is installed; run "
+            ".venv/bin/python -m pip uninstall -y RPi.GPIO",
+        )
+
+    if not settings.lcd_enabled:
+        return CheckResult(
+            "WARN",
+            "GPIO compatibility",
+            "classic RPi.GPIO is absent; rpi-lgpio is required only when LCD_ENABLED is true",
+        )
+
+    compatibility_version = distribution_lookup("rpi-lgpio")
+    if compatibility_version is None:
+        return CheckResult(
+            "FAIL",
+            "GPIO compatibility",
+            "rpi-lgpio is missing while LCD_ENABLED is true; install python3-rpi-lgpio",
+        )
+
+    origin = module_origin_lookup("RPi.GPIO")
+    if origin != BOOKWORM_GPIO_MODULE:
+        visible_origin = origin or "no importable module"
+        return CheckResult(
+            "FAIL",
+            "GPIO compatibility",
+            f"rpi-lgpio {compatibility_version} is installed but RPi.GPIO resolves to "
+            f"{visible_origin}; expected {BOOKWORM_GPIO_MODULE}",
+        )
+    return CheckResult(
+        "PASS",
+        "GPIO compatibility",
+        f"rpi-lgpio {compatibility_version} provides {origin}",
+    )
+
+
 def check_preflight(
     settings: Settings,
     *,
     command_runner: CommandRunner = subprocess.run,
     executable_finder: Callable[[str], str | None] = shutil.which,
     path_exists: Callable[[Path], bool] = Path.exists,
+    distribution_lookup: DistributionLookup = _distribution_version,
+    module_origin_lookup: ModuleOriginLookup = _module_origin,
 ) -> list[CheckResult]:
     """Inspect configuration and devices without opening either hardware stream."""
     results: list[CheckResult] = []
@@ -217,6 +287,13 @@ def check_preflight(
                 f"{SPI_DEVICE_PATH} is missing; the optional LCD remains disabled",
             )
         )
+    results.append(
+        _gpio_compatibility_result(
+            settings,
+            distribution_lookup=distribution_lookup,
+            module_origin_lookup=module_origin_lookup,
+        )
+    )
 
     if settings.sensor_source != "serial":
         results.append(
@@ -437,6 +514,8 @@ def run(
     command_runner: CommandRunner = subprocess.run,
     executable_finder: Callable[[str], str | None] = shutil.which,
     path_exists: Callable[[Path], bool] = Path.exists,
+    distribution_lookup: DistributionLookup = _distribution_version,
+    module_origin_lookup: ModuleOriginLookup = _module_origin,
     sink_factory: SinkFactory = create_display_sink,
     renderer_factory: RendererFactory = CaptionFrameRenderer,
     sleeper: Callable[[float], None] = time.sleep,
@@ -475,6 +554,8 @@ def run(
                 command_runner=command_runner,
                 executable_finder=executable_finder,
                 path_exists=path_exists,
+                distribution_lookup=distribution_lookup,
+                module_origin_lookup=module_origin_lookup,
             )
         )
     if args.check in {"audio", "all"}:

@@ -93,23 +93,61 @@ sudo apt install \
 ```
 
 Use `rpi-lgpio` as the `RPi.GPIO` compatibility implementation on Debian 12.
-Do not also install the classic `RPi.GPIO` package with `pip`; the two
-implementations can conflict.
+There is a resolver metadata mismatch to handle deliberately: Adafruit Blinka
+declares a dependency on the distribution named `RPi.GPIO`, while Debian's
+distribution is named `rpi-lgpio` even though it provides the compatible
+`RPi.GPIO` Python module. Pip therefore may install the classic `RPi.GPIO`
+wheel inside the virtual environment, where it shadows Bookworm's correct
+system module.
 
-Create a candidate-only virtual environment that can see the Bookworm GPIO
-packages, then install this project and the Adafruit display dependency:
+Create a candidate-only environment with access to Bookworm packages. Install
+all project dependencies, then immediately remove the resolver-added classic
+wheel before any application or hardware import:
 
 ```bash
 python3 -m venv --system-site-packages .venv
 .venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install -e '.[r4]'
+.venv/bin/python -m pip install '.[dev,r4]'
+.venv/bin/python -m pip uninstall -y RPi.GPIO
 ```
 
-For development tests on the candidate, install the development extra too:
+The uninstall command uses the candidate venv's pip. It removes only the
+classic wheel from that venv; it does not remove the Debian package. With the
+shadow gone, `--system-site-packages` reveals Debian's `rpi-lgpio`
+implementation.
+
+Verify the distribution metadata and the actual imported module before running
+the dashboard, diagnostic, or any LCD code:
 
 ```bash
-.venv/bin/python -m pip install -e '.[dev,r4]'
+.venv/bin/python -m pip show rpi-lgpio
+
+if .venv/bin/python -m pip show RPi.GPIO; then
+  echo "FAIL: classic RPi.GPIO still exists in the candidate venv"
+  exit 1
+else
+  echo "PASS: classic RPi.GPIO distribution is absent"
+fi
+
+.venv/bin/python - <<'PY'
+import RPi.GPIO as GPIO
+
+print(GPIO.__file__)
+print(GPIO.VERSION)
+assert GPIO.__file__ == "/usr/lib/python3/dist-packages/RPi/GPIO/__init__.py"
+assert GPIO.VERSION == "0.7.2"
+PY
 ```
+
+`pip show rpi-lgpio` must report the Bookworm package, `pip show RPi.GPIO` must
+be absent, and the import must resolve to
+`/usr/lib/python3/dist-packages/RPi/GPIO/__init__.py` with compatibility version
+`0.7.2`.
+
+Do not use a generic `pip check` as proof that this deliberate compatibility
+setup is broken or clean. Blinka's declared distribution name remains
+`RPi.GPIO`, so pip metadata can report that requirement as unsatisfied even
+while the verified `rpi-lgpio` module is the intended working implementation.
 
 The display package follows Adafruit's Raspberry Pi/CircuitPython approach:
 
@@ -291,8 +329,9 @@ Run the non-opening preflight first:
 ```
 
 Preflight calls `arecord -L`, verifies the configured audio name, observes SPI
-and stable serial paths, and reports only whether an OpenAI credential is
-configured. It never prints that credential.
+and stable serial paths, checks that classic `RPi.GPIO` is absent, and requires
+the Bookworm `rpi-lgpio` module when the LCD is enabled. It reports only whether
+an OpenAI credential is configured and never prints that credential.
 
 Speak during the bounded microphone check:
 
@@ -485,8 +524,10 @@ Do not proceed from a mock-rendered image.
 
 Power off before rechecking VIN voltage, common ground, SCK GPIO11, MOSI
 GPIO10, CS GPIO8, D/C GPIO25, and RST GPIO24. Confirm the candidate environment
-was created with `--system-site-packages` and installed with `.[r4]`. Leave
-`LCD_BACKLIGHT_PIN` blank when `BL` is disconnected or pulled high.
+was created with `--system-site-packages`, then repeat the documented
+`.[dev,r4]` install, immediate classic-wheel uninstall, and GPIO import
+verification. Leave `LCD_BACKLIGHT_PIN` blank when `BL` is disconnected or
+pulled high.
 
 ### The caption page loads but listening will not start
 

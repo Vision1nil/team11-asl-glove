@@ -46,6 +46,37 @@ def settings(**overrides: str) -> Settings:
     return Settings.from_mapping(BASE_VALUES | overrides)
 
 
+def gpio_preflight_result(
+    module: ModuleType,
+    *,
+    classic_version: str | None,
+    compatibility_version: str | None,
+    module_origin: str | None,
+) -> object:
+    versions = {
+        "RPi.GPIO": classic_version,
+        "rpi-lgpio": compatibility_version,
+    }
+
+    def runner(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout="plughw:CARD=Device,DEV=0\n",
+            stderr="",
+        )
+
+    results = module.check_preflight(
+        settings(),
+        command_runner=runner,
+        executable_finder=lambda _name: "/usr/bin/arecord",
+        path_exists=lambda _path: True,
+        distribution_lookup=versions.get,
+        module_origin_lookup=lambda _name: module_origin,
+    )
+    return next(result for result in results if result.name == "GPIO compatibility")
+
+
 def test_help_exposes_only_bounded_real_hardware_checks() -> None:
     completed = subprocess.run(
         [sys.executable, str(SCRIPT), "--help"],
@@ -95,10 +126,15 @@ def test_off_r4_is_an_honest_skip_with_exit_two_and_no_checks(
         called = True
         return settings()
 
+    def unexpected_gpio_probe(_name: str) -> str | None:
+        raise AssertionError("GPIO metadata or modules must not be probed off the R4")
+
     exit_code = module.run(
         module.build_parser().parse_args(["--check", "all"]),
         model_reader=lambda: "MacBook Pro",
         settings_loader=settings_loader,
+        distribution_lookup=unexpected_gpio_probe,
+        module_origin_lookup=unexpected_gpio_probe,
     )
 
     output = capsys.readouterr().out
@@ -157,6 +193,50 @@ def test_preflight_lists_and_checks_the_configured_alsa_device_without_recording
     )
     assert SECRET not in "\n".join(result.detail for result in results)
     assert tmp_path.exists()
+
+
+def test_preflight_passes_safe_bookworm_rpi_lgpio_module() -> None:
+    module = load_script()
+
+    result = gpio_preflight_result(
+        module,
+        classic_version=None,
+        compatibility_version="0.6",
+        module_origin="/usr/lib/python3/dist-packages/RPi/GPIO/__init__.py",
+    )
+
+    assert result.status == "PASS"
+    assert "rpi-lgpio 0.6" in result.detail
+    assert "/usr/lib/python3/dist-packages/RPi/GPIO/__init__.py" in result.detail
+
+
+def test_preflight_fails_when_classic_rpi_gpio_distribution_shadows_bookworm() -> None:
+    module = load_script()
+
+    result = gpio_preflight_result(
+        module,
+        classic_version="0.7.1",
+        compatibility_version="0.6",
+        module_origin="/usr/lib/python3/dist-packages/RPi/GPIO/__init__.py",
+    )
+
+    assert result.status == "FAIL"
+    assert "classic RPi.GPIO 0.7.1" in result.detail
+    assert "pip uninstall -y RPi.GPIO" in result.detail
+
+
+def test_preflight_fails_when_lcd_enabled_without_rpi_lgpio() -> None:
+    module = load_script()
+
+    result = gpio_preflight_result(
+        module,
+        classic_version=None,
+        compatibility_version=None,
+        module_origin=None,
+    )
+
+    assert result.status == "FAIL"
+    assert "rpi-lgpio is missing" in result.detail
 
 
 def test_audio_check_captures_raw_pcm_to_memory_and_reports_rms_without_secret(
@@ -349,7 +429,7 @@ def test_documentation_preserves_friday_serial_path_and_exact_r4_setup() -> None
         "python3-spidev",
     ):
         assert package in guide
-    assert "pip install -e '.[r4]'" in guide
+    assert "pip install '.[dev,r4]'" in guide
     assert "OPENAI_API_KEY=" in guide
     assert "OPENAI_API_KEY=sk-" not in guide
     assert "raspi-config nonint do_spi 0" in guide
@@ -404,3 +484,23 @@ def test_blank_key_guide_uses_disabled_ui_and_direct_localhost_put() -> None:
     assert "HTTP 503" in guide
     assert "OPENAI_API_KEY" in guide
     assert "Turning listening on is rejected" not in guide
+
+
+def test_guide_removes_classic_gpio_wheel_and_verifies_bookworm_compatibility() -> None:
+    guide = (ROOT / "docs" / "r4-speech-captions.md").read_text(encoding="utf-8")
+    install = ".venv/bin/python -m pip install '.[dev,r4]'"
+    cleanup = ".venv/bin/python -m pip uninstall -y RPi.GPIO"
+    gpio_import = "import RPi.GPIO as GPIO"
+
+    assert install in guide
+    assert cleanup in guide
+    assert guide.index(install) < guide.index(cleanup) < guide.index(gpio_import)
+    assert "before any application or hardware import" in guide
+    assert "resolver metadata" in guide
+    assert "reveals Debian's `rpi-lgpio`" in guide
+    assert ".venv/bin/python -m pip show rpi-lgpio" in guide
+    assert ".venv/bin/python -m pip show RPi.GPIO" in guide
+    assert "/usr/lib/python3/dist-packages/RPi/GPIO/__init__.py" in guide
+    assert 'GPIO.VERSION == "0.7.2"' in guide
+    assert "Do not use a generic `pip check`" in guide
+    assert "Do not also install the classic `RPi.GPIO` package" not in guide
