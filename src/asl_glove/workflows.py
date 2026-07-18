@@ -16,7 +16,17 @@ from asl_glove.capture import (
     CaptureWindow,
     validate_training_label,
 )
-from asl_glove.dataset import DatasetCatalog, scan_dataset
+from asl_glove.dataset import DatasetCatalog, scan_dataset, scan_recording_ids
+from asl_glove.dataset_registry import (
+    DatasetMetadata,
+    DatasetRegistryError,
+    LoadedDataset,
+    activate_dataset,
+    append_recording,
+    create_dataset,
+    list_datasets,
+    load_active_dataset,
+)
 from asl_glove.features import LEAN_FULL_RANGE_ADC_PROFILE
 from asl_glove.hub import SensorHub
 from asl_glove.lean import ALLOWED_LABELS
@@ -94,16 +104,20 @@ class WorkflowCoordinator:
         capture: WindowCapture | CaptureController,
         data_root: str | Path,
         model_root: str | Path,
+        dataset_root: str | Path | None = None,
     ) -> None:
         self.hub = hub
         self._capture = capture
         self._data_root = Path(data_root)
         self._model_root = Path(model_root)
+        self._dataset_root = Path(dataset_root) if dataset_root is not None else None
+        self._active_dataset: LoadedDataset | None = None
         self._guard = asyncio.Lock()
         self._active_task: asyncio.Task[None] | None = None
         self._active_operation_id: str | None = None
         self._closed = False
         self._session_id: str | None = None
+        self._session_dataset_id: str | None = None
         self._catalog = scan_dataset(self._data_root)
         self._model_status = inspect_current_model(
             self._model_root,
@@ -112,6 +126,8 @@ class WorkflowCoordinator:
         )
 
     async def initialize(self) -> None:
+        if self._dataset_root is not None:
+            await self._initialize_dataset_registry()
         await self._refresh_catalog()
         await self.hub.patch_sections(
             calibration={
@@ -137,7 +153,7 @@ class WorkflowCoordinator:
         ready = not self._catalog.issues and all(
             counts[label] >= MIN_RECORDINGS_PER_CLASS for label in ALLOWED_LABELS
         )
-        return {
+        payload: dict[str, object] = {
             "counts": counts,
             "total": sum(counts.values()),
             "fingerprint": self._catalog.fingerprint,
@@ -147,6 +163,120 @@ class WorkflowCoordinator:
             ],
             "minimum_per_class": MIN_RECORDINGS_PER_CLASS,
             "ready_for_training": ready,
+        }
+        if self._active_dataset is not None:
+            payload.update(
+                {
+                    "dataset_id": self._active_dataset.metadata.dataset_id,
+                    "display_name": self._active_dataset.metadata.display_name,
+                    "revision_id": self._active_dataset.revision.revision_id,
+                }
+            )
+        return payload
+
+    def datasets_payload(self) -> dict[str, object]:
+        if self._dataset_root is None or self._active_dataset is None:
+            raise WorkflowError(
+                "dataset_registry_unavailable",
+                "Named datasets are not configured",
+            )
+        catalog = list_datasets(self._dataset_root)
+        try:
+            catalog.require_clean()
+        except DatasetRegistryError as exc:
+            raise WorkflowError(exc.code, str(exc)) from exc
+        active_id = self._active_dataset.metadata.dataset_id
+        items = sorted(
+            catalog.datasets,
+            key=lambda item: (
+                item.metadata.created_at,
+                item.metadata.dataset_id,
+            ),
+            reverse=True,
+        )
+        return {
+            "active_dataset_id": active_id,
+            "datasets": [
+                {
+                    "dataset_id": item.metadata.dataset_id,
+                    "display_name": item.metadata.display_name,
+                    "created_at": item.metadata.created_at.isoformat(),
+                    "revision_id": item.revision.revision_id,
+                    "counts": dict(zip(ALLOWED_LABELS, item.revision.counts, strict=True)),
+                    "total": len(item.revision.recording_ids),
+                    "active": item.metadata.dataset_id == active_id,
+                }
+                for item in items
+            ],
+        }
+
+    async def create_named_dataset(self, display_name: object) -> dict[str, object]:
+        if not isinstance(display_name, str):
+            raise WorkflowError("invalid_display_name", "Dataset name must be text")
+        async with self._guard:
+            self._ensure_open()
+            if self._active_task is not None:
+                raise self._busy_error()
+            if self._dataset_root is None:
+                raise WorkflowError(
+                    "dataset_registry_unavailable",
+                    "Named datasets are not configured",
+                )
+            try:
+                metadata = await asyncio.to_thread(
+                    create_dataset,
+                    self._dataset_root,
+                    display_name,
+                )
+                active = await asyncio.to_thread(
+                    activate_dataset,
+                    self._dataset_root,
+                    metadata.dataset_id,
+                )
+            except DatasetRegistryError as exc:
+                raise WorkflowError(exc.code, str(exc)) from exc
+            self._active_dataset = active
+            self._session_id = None
+            self._session_dataset_id = None
+            await self._refresh_catalog_locked()
+            return self._dataset_summary(active)
+
+    async def activate_named_dataset(self, dataset_id: object) -> dict[str, object]:
+        if not isinstance(dataset_id, str):
+            raise WorkflowError("invalid_dataset_id", "Dataset ID must be text")
+        async with self._guard:
+            self._ensure_open()
+            if self._active_task is not None:
+                raise self._busy_error()
+            if self._dataset_root is None:
+                raise WorkflowError(
+                    "dataset_registry_unavailable",
+                    "Named datasets are not configured",
+                )
+            try:
+                active = await asyncio.to_thread(
+                    activate_dataset,
+                    self._dataset_root,
+                    dataset_id,
+                )
+            except DatasetRegistryError as exc:
+                raise WorkflowError(exc.code, str(exc)) from exc
+            self._active_dataset = active
+            self._session_id = None
+            self._session_dataset_id = None
+            await self._refresh_catalog_locked()
+            return self._dataset_summary(active)
+
+    def _dataset_summary(self, dataset: LoadedDataset) -> dict[str, object]:
+        return {
+            "dataset_id": dataset.metadata.dataset_id,
+            "display_name": dataset.metadata.display_name,
+            "revision_id": dataset.revision.revision_id,
+            "counts": dict(zip(ALLOWED_LABELS, dataset.revision.counts, strict=True)),
+            "active": (
+                self._active_dataset is not None
+                and self._active_dataset.metadata.dataset_id == dataset.metadata.dataset_id
+            ),
         }
 
     def model_payload(self) -> dict[str, object]:
@@ -166,6 +296,11 @@ class WorkflowCoordinator:
             if self._active_task is not None:
                 raise self._busy_error()
             self._session_id = f"session-{_token()}"
+            self._session_dataset_id = (
+                self._active_dataset.metadata.dataset_id
+                if self._active_dataset is not None
+                else None
+            )
             session_id = self._session_id
         await self.hub.patch_sections(
             collection={
@@ -182,7 +317,14 @@ class WorkflowCoordinator:
             valid_label = validate_training_label(label)
         except ValueError as exc:
             raise WorkflowError("invalid_label", str(exc)) from exc
-        if not isinstance(session_id, str) or session_id != self._session_id:
+        if (
+            not isinstance(session_id, str)
+            or session_id != self._session_id
+            or (
+                self._active_dataset is not None
+                and self._session_dataset_id != self._active_dataset.metadata.dataset_id
+            )
+        ):
             raise WorkflowError("session_mismatch", "Create or select the current session first")
         return await self._start(
             "training_capture",
@@ -336,6 +478,19 @@ class WorkflowCoordinator:
         )
         await self.hub.patch_sections(workflow={"phase": "saving", "message": "Saving recording"})
         await asyncio.to_thread(save_recording, recording, self._data_root)
+        if self._dataset_root is not None and self._active_dataset is not None:
+            revision = await asyncio.to_thread(
+                append_recording,
+                self._dataset_root,
+                self._data_root,
+                self._active_dataset.metadata.dataset_id,
+                recording.recording_id,
+                LEAN_FULL_RANGE_ADC_PROFILE,
+            )
+            self._active_dataset = LoadedDataset(
+                metadata=self._active_dataset.metadata,
+                revision=revision,
+            )
         await self._refresh_catalog()
 
     async def _run_model_training(
@@ -426,7 +581,19 @@ class WorkflowCoordinator:
         )
 
     async def _refresh_catalog(self) -> None:
-        self._catalog = await asyncio.to_thread(scan_dataset, self._data_root)
+        async with self._guard:
+            await self._refresh_catalog_locked()
+
+    async def _refresh_catalog_locked(self) -> None:
+        if self._active_dataset is None:
+            self._catalog = await asyncio.to_thread(scan_dataset, self._data_root)
+        else:
+            self._catalog = await asyncio.to_thread(
+                scan_recording_ids,
+                self._data_root,
+                self._active_dataset.revision.recording_ids,
+                LEAN_FULL_RANGE_ADC_PROFILE,
+            )
         self._model_status = await asyncio.to_thread(
             inspect_current_model,
             self._model_root,
@@ -437,6 +604,37 @@ class WorkflowCoordinator:
             dataset=self.dataset_payload(),
             model=self.model_payload(),
         )
+
+    async def _initialize_dataset_registry(self) -> None:
+        assert self._dataset_root is not None
+        try:
+            self._active_dataset = await asyncio.to_thread(
+                load_active_dataset,
+                self._dataset_root,
+            )
+            return
+        except DatasetRegistryError as exc:
+            if exc.code not in {"active_dataset_missing", "invalid_dataset_root"}:
+                raise WorkflowError(exc.code, str(exc)) from exc
+        legacy = await asyncio.to_thread(scan_dataset, self._data_root)
+        if legacy.recordings or legacy.issues:
+            raise WorkflowError(
+                "dataset_migration_required",
+                "Existing recordings require the explicit dataset migration",
+            )
+        try:
+            metadata: DatasetMetadata = await asyncio.to_thread(
+                create_dataset,
+                self._dataset_root,
+                "First dataset",
+            )
+            self._active_dataset = await asyncio.to_thread(
+                activate_dataset,
+                self._dataset_root,
+                metadata.dataset_id,
+            )
+        except DatasetRegistryError as exc:
+            raise WorkflowError(exc.code, str(exc)) from exc
 
     async def wait_until_idle(self) -> None:
         while True:

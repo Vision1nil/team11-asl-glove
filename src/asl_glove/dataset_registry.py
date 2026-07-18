@@ -25,6 +25,7 @@ from asl_glove.recordings import RECORDING_ID_PATTERN
 DATASET_SCHEMA_VERSION = 1
 DATASET_REVISION_SCHEMA_VERSION = 1
 DATASET_POINTER_SCHEMA_VERSION = 1
+ACTIVE_DATASET_POINTER_SCHEMA_VERSION = 1
 DISPLAY_NAME_MAX_LENGTH = 80
 DATASET_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 REVISION_ID_PATTERN = re.compile(r"^revision-([0-9]{6})-([0-9a-f]{12})$")
@@ -459,6 +460,15 @@ def _pointer_payload(revision: DatasetRevision) -> dict[str, object]:
     }
 
 
+def _active_pointer_payload(revision: DatasetRevision) -> dict[str, object]:
+    return {
+        "active_dataset_pointer_schema_version": ACTIVE_DATASET_POINTER_SCHEMA_VERSION,
+        "dataset_id": revision.dataset_id,
+        "revision_id": revision.revision_id,
+        "revision_sha256": revision.revision_sha256,
+    }
+
+
 def _read_json_object(path: Path, code: str) -> dict[str, object]:
     try:
         if path.is_symlink() or not path.is_file():
@@ -622,6 +632,44 @@ def load_dataset(root: Path, dataset_id: str) -> LoadedDataset:
     safe_id = _validate_dataset_id(dataset_id)
     state = _load_dataset_state(root_path, safe_id)
     return LoadedDataset(metadata=state.metadata, revision=state.current)
+
+
+def load_active_dataset(root: Path) -> LoadedDataset:
+    root_path = _dataset_root(root, create=False)
+    pointer = _read_json_object(root_path / "active.json", "active_dataset_missing")
+    if set(pointer) != {
+        "active_dataset_pointer_schema_version",
+        "dataset_id",
+        "revision_id",
+        "revision_sha256",
+    }:
+        raise DatasetRegistryError(
+            "invalid_active_pointer",
+            "Active dataset pointer fields are invalid",
+        )
+    if pointer["active_dataset_pointer_schema_version"] != ACTIVE_DATASET_POINTER_SCHEMA_VERSION:
+        raise DatasetRegistryError(
+            "invalid_active_pointer",
+            "Unsupported active dataset pointer schema",
+        )
+    dataset_id = _validate_dataset_id(pointer["dataset_id"])
+    loaded = load_dataset(root_path, dataset_id)
+    if (
+        pointer["revision_id"] != loaded.revision.revision_id
+        or pointer["revision_sha256"] != loaded.revision.revision_sha256
+    ):
+        raise DatasetRegistryError(
+            "active_pointer_mismatch",
+            "Active dataset pointer does not match its current revision",
+        )
+    return loaded
+
+
+def activate_dataset(root: Path, dataset_id: str) -> LoadedDataset:
+    root_path = _dataset_root(root, create=False)
+    loaded = load_dataset(root_path, dataset_id)
+    _atomic_write_json(root_path / "active.json", _active_pointer_payload(loaded.revision))
+    return loaded
 
 
 def list_datasets(root: Path) -> DatasetRegistryCatalog:

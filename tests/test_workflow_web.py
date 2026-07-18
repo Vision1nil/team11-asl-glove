@@ -38,13 +38,14 @@ class FakeCapture:
         return capture_window()
 
 
-def workflow_app(tmp_path: Path):  # type: ignore[no-untyped-def]
+def workflow_app(tmp_path: Path, *, managed: bool = False):  # type: ignore[no-untyped-def]
     hub = SensorHub()
     coordinator = WorkflowCoordinator(
         hub=hub,
         capture=FakeCapture(),
         data_root=tmp_path / "recordings",
         model_root=tmp_path / "models",
+        dataset_root=tmp_path / "datasets" if managed else None,
     )
     return create_app(hub=hub, workflow=coordinator), coordinator
 
@@ -116,3 +117,74 @@ def test_workflow_routes_are_explicitly_unavailable_without_configuration() -> N
     assert dataset.status_code == 503
     assert dataset.json()["detail"]["code"] == "workflow_not_configured"
     assert session.status_code == 503
+
+
+def test_dataset_catalog_create_activate_and_capture_are_server_owned(
+    tmp_path: Path,
+) -> None:
+    app, coordinator = workflow_app(tmp_path, managed=True)
+
+    with TestClient(app) as client:
+        initial = client.get("/api/datasets")
+        created = client.post("/api/datasets", json={"display_name": "Second glove run"})
+        dataset_id = created.json()["dataset_id"]
+        catalog = client.get("/api/datasets")
+        session_id = client.post("/api/sessions").json()["session_id"]
+        capture = client.post(
+            "/api/captures/training",
+            json={"session_id": session_id, "label": "A"},
+        )
+        assert client.portal is not None
+        client.portal.call(coordinator.wait_until_idle)
+        compact = client.get("/api/dataset")
+
+    assert initial.status_code == 200
+    assert len(initial.json()["datasets"]) == 1
+    assert created.status_code == 201
+    assert created.json()["active"] is True
+    assert len(catalog.json()["datasets"]) == 2
+    assert sum(item["active"] for item in catalog.json()["datasets"]) == 1
+    assert capture.status_code == 202
+    assert compact.json()["dataset_id"] == dataset_id
+    assert compact.json()["counts"] == {"A": 1, "B": 0, "C": 0}
+
+
+def test_dataset_activation_invalidates_old_collection_session(tmp_path: Path) -> None:
+    app, _ = workflow_app(tmp_path, managed=True)
+
+    with TestClient(app) as client:
+        first = client.get("/api/datasets").json()["datasets"][0]["dataset_id"]
+        session_id = client.post("/api/sessions").json()["session_id"]
+        second = client.post("/api/datasets", json={"display_name": "Fresh"}).json()["dataset_id"]
+        restored = client.put("/api/datasets/active", json={"dataset_id": first})
+        rejected = client.post(
+            "/api/captures/training",
+            json={"session_id": session_id, "label": "A"},
+        )
+
+    assert second != first
+    assert restored.status_code == 200
+    assert restored.json()["dataset_id"] == first
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"]["code"] == "session_mismatch"
+
+
+def test_dataset_requests_are_strict_and_missing_activation_is_404(
+    tmp_path: Path,
+) -> None:
+    app, _ = workflow_app(tmp_path, managed=True)
+
+    with TestClient(app) as client:
+        blank = client.post("/api/datasets", json={"display_name": "  "})
+        extra = client.post(
+            "/api/datasets",
+            json={"display_name": "Valid", "unexpected": True},
+        )
+        missing = client.put(
+            "/api/datasets/active",
+            json={"dataset_id": "dataset-does-not-exist"},
+        )
+
+    assert blank.status_code == 422
+    assert extra.status_code == 422
+    assert missing.status_code == 404
