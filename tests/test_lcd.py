@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -13,6 +15,8 @@ from asl_glove.captions import CaptionDisplayView
 from asl_glove.lcd import (
     FRAME_HEIGHT,
     FRAME_WIDTH,
+    MAX_RENDER_TEXT_CHARS,
+    MAX_WORD_FRAGMENT_CHARS,
     CaptionDisplayWorker,
     CaptionFrameRenderer,
     DisplayError,
@@ -158,6 +162,78 @@ def test_long_final_and_partial_text_never_overflows_any_frame_edge() -> None:
     )
 
 
+class CountingRenderer(CaptionFrameRenderer):
+    def __init__(self) -> None:
+        super().__init__()
+        self.measured_characters = 0
+        self.largest_measurement = 0
+
+    def measure_text(self, text: str, *, font_role: str = "body") -> float:
+        self.measured_characters += len(text)
+        self.largest_measurement = max(self.largest_measurement, len(text))
+        return super().measure_text(text, font_role=font_role)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("provider_size", [10_000, 20_000])
+def test_pathological_provider_word_has_bounded_linear_render_work(
+    provider_size: int,
+) -> None:
+    renderer = CountingRenderer()
+    provider_text = ("W" * provider_size) + "NEWEST"
+
+    wrapped = renderer.wrap_text(
+        provider_text,
+        max_width=renderer.finalized_region.width,
+    )
+    retained = "".join(wrapped)
+
+    assert retained.endswith("NEWEST")
+    assert len(retained) == MAX_RENDER_TEXT_CHARS
+    assert renderer.largest_measurement <= MAX_RENDER_TEXT_CHARS
+    assert renderer.measured_characters <= MAX_RENDER_TEXT_CHARS * 12
+    assert all(len(piece) <= MAX_WORD_FRAGMENT_CHARS for piece in wrapped)
+
+
+def test_pathological_caption_history_retains_newest_content_with_bounded_work() -> None:
+    renderer = CountingRenderer()
+    finalized = tuple(f"{index:04d}-" + ("old " * 200) for index in range(25))
+    finalized = (*finalized, "NEWEST FINAL")
+    partial = ("changing " * 2_000) + "NEWEST PARTIAL"
+
+    layout = renderer.layout(
+        view(
+            "listening",
+            finalized=finalized,
+            partial=partial,
+        )
+    )
+    visible_final = " ".join(line.text for line in layout.finalized_lines)
+    visible_partial = " ".join(line.text for line in layout.partial_lines)
+
+    assert "NEWEST FINAL" in visible_final
+    assert "NEWEST PARTIAL" in visible_partial
+    assert "0000-" not in visible_final
+    assert renderer.measured_characters <= MAX_RENDER_TEXT_CHARS * 30
+
+
+def test_pillow_fallback_font_preserves_readable_role_sizes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        CaptionFrameRenderer,
+        "_resolve_font",
+        staticmethod(lambda font_path: None),
+    )
+
+    renderer = CaptionFrameRenderer(font_path="/missing/DejaVuSans.ttf")
+    widths = {
+        role: renderer.measure_text("MMMM", font_role=role)
+        for role in ("label", "partial", "body", "error", "status")
+    }
+
+    assert widths["status"] > widths["error"] > widths["body"] > widths["partial"] > widths["label"]
+
+
 class ForbiddenImporter:
     def __call__(self, name: str) -> Any:
         raise AssertionError(f"hardware import attempted while disabled: {name}")
@@ -206,6 +282,10 @@ class FakeDriver:
         self.images: list[Image.Image] = []
 
     def image(self, frame: Image.Image) -> None:
+        rotation = self.kwargs["rotation"]
+        expected_size = (240, 320) if rotation in {0, 180} else (320, 240)
+        if frame.size != expected_size:
+            raise ValueError(f"driver expected {expected_size}, got {frame.size}")
         self.images.append(frame)
 
 
@@ -278,6 +358,32 @@ def test_enabled_factory_configures_real_native_panel_and_symbolic_gpio() -> Non
     assert digitalio.created[3].direction is digitalio.Direction.OUTPUT
     assert digitalio.created[3].value is False
     assert all(gpio.deinit_calls == 1 for gpio in digitalio.created)
+
+
+@pytest.mark.parametrize(
+    ("rotation", "driver_frame_size"),
+    [(0, (240, 320)), (90, (320, 240)), (180, (240, 320)), (270, (320, 240))],
+)
+def test_sink_adapts_fixed_landscape_frame_to_each_driver_rotation(
+    rotation: int,
+    driver_frame_size: tuple[int, int],
+) -> None:
+    importer, _, _, st7789 = fake_hardware_modules()
+    sink = create_display_sink(
+        enabled=True,
+        rotation=rotation,
+        module_importer=importer,
+    )
+    frame = Image.new("RGB", (320, 240), (1, 2, 3))
+
+    sink.show(frame)
+    sink.close()
+
+    assert st7789.instances[0].images[0].size == driver_frame_size
+    if rotation in {90, 270}:
+        assert st7789.instances[0].images[0] is frame
+    else:
+        assert st7789.instances[0].images[0] is not frame
 
 
 @pytest.mark.parametrize("rotation", [-90, 45, 360, True])
@@ -354,6 +460,19 @@ class LabelRenderer:
         return frame
 
 
+class BlockingRenderer(LabelRenderer):
+    def __init__(self) -> None:
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.render_thread: threading.Thread | None = None
+
+    def render(self, caption_view: CaptionDisplayView) -> Image.Image:
+        self.render_thread = threading.current_thread()
+        self.started.set()
+        self.release.wait()
+        return super().render(caption_view)
+
+
 class RecordingSink:
     def __init__(self, *, show_failures: int = 0, close_failure: bool = False) -> None:
         self.frames: list[Image.Image] = []
@@ -373,6 +492,34 @@ class RecordingSink:
             raise RuntimeError("gpio-secret")
 
 
+class BlockingShowSink(RecordingSink):
+    def __init__(self) -> None:
+        super().__init__()
+        self.show_started = threading.Event()
+        self.show_release = threading.Event()
+        self.show_thread_was_daemon: bool | None = None
+
+    def show(self, frame: Image.Image) -> None:
+        self.show_thread_was_daemon = threading.current_thread().daemon
+        self.show_started.set()
+        self.show_release.wait()
+        super().show(frame)
+
+
+class BlockingCloseSink(RecordingSink):
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_started = threading.Event()
+        self.close_release = threading.Event()
+        self.close_thread_was_daemon: bool | None = None
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self.close_thread_was_daemon = threading.current_thread().daemon
+        self.close_started.set()
+        self.close_release.wait()
+
+
 class UnsafeDisplayErrorSink(RecordingSink):
     def show(self, frame: Image.Image) -> None:
         del frame
@@ -381,6 +528,197 @@ class UnsafeDisplayErrorSink(RecordingSink):
 
 async def immediate_to_thread(function: Callable[..., object], *args: object) -> object:
     return function(*args)
+
+
+async def wait_for_thread_event(event: threading.Event) -> None:
+    while not event.is_set():
+        await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize(
+    "io_timeout_s",
+    [0.0, -1.0, math.inf, math.nan, True, None, "1"],
+)
+def test_worker_requires_a_positive_finite_io_timeout(io_timeout_s: object) -> None:
+    with pytest.raises(ValueError, match="io_timeout_s"):
+        CaptionDisplayWorker(RecordingSink(), io_timeout_s=io_timeout_s)
+
+
+@pytest.mark.anyio
+async def test_stuck_show_times_out_without_blocking_close_or_process_exit() -> None:
+    sink = BlockingShowSink()
+    display_errors: list[str | None] = []
+    worker = CaptionDisplayWorker(
+        sink,
+        renderer=LabelRenderer(),
+        on_display_error=display_errors.append,
+        io_timeout_s=0.02,
+    )
+    await worker.start()
+    try:
+        await worker.submit(view("listening", partial="blocked"))
+        await wait_for_thread_event(sink.show_started)
+        await asyncio.wait_for(worker.wait_idle(), timeout=0.5)
+        await asyncio.wait_for(worker.close(), timeout=0.5)
+    finally:
+        sink.show_release.set()
+
+    assert sink.show_thread_was_daemon is True
+    assert sink.close_calls == 0
+    assert any("timed out" in (message or "") for message in display_errors)
+
+
+@pytest.mark.anyio
+async def test_blocking_renderer_runs_off_loop_and_heartbeat_keeps_moving() -> None:
+    renderer = BlockingRenderer()
+    worker = CaptionDisplayWorker(
+        RecordingSink(),
+        renderer=renderer,
+        io_timeout_s=0.5,
+    )
+    main_thread = threading.current_thread()
+    await worker.start()
+    try:
+        await worker.submit(view("listening", partial="render off loop"))
+        await wait_for_thread_event(renderer.started)
+        heartbeat = asyncio.create_task(asyncio.sleep(0, result="alive"))
+
+        assert await asyncio.wait_for(heartbeat, timeout=1.0) == "alive"
+        assert renderer.render_thread is not main_thread
+    finally:
+        renderer.release.set()
+    await worker.wait_idle()
+    await worker.close()
+
+
+@pytest.mark.anyio
+async def test_stuck_sink_close_times_out_and_still_completes_worker_close() -> None:
+    sink = BlockingCloseSink()
+    display_errors: list[str | None] = []
+    worker = CaptionDisplayWorker(
+        sink,
+        renderer=LabelRenderer(),
+        on_display_error=display_errors.append,
+        io_timeout_s=0.02,
+    )
+    await worker.start()
+    await worker.submit(view("listening", partial="rendered"))
+    await worker.wait_idle()
+    try:
+        await asyncio.wait_for(worker.close(), timeout=0.5)
+    finally:
+        sink.close_release.set()
+
+    assert sink.close_started.is_set()
+    assert sink.close_thread_was_daemon is True
+    assert sink.close_calls == 1
+    assert "shutdown timed out" in (display_errors[-1] or "")
+
+
+class CancellationSuppressingOffloader:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls: list[asyncio.Task[object] | None] = []
+
+    async def __call__(self, function: Callable[..., object], *args: object) -> object:
+        self.calls.append(asyncio.current_task())
+        self.started.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            await self.release.wait()
+        return function(*args)
+
+
+async def self_cancelling_offloader(
+    function: Callable[..., object],
+    *args: object,
+) -> object:
+    del function, args
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel()
+    await asyncio.sleep(0)
+    raise AssertionError("cancelled offloader unexpectedly resumed")
+
+
+@pytest.mark.anyio
+async def test_cancellation_suppressing_offload_is_detached_after_timeout() -> None:
+    sink = RecordingSink(show_failures=1)
+    offloader = CancellationSuppressingOffloader()
+    display_errors: list[str | None] = []
+    worker = CaptionDisplayWorker(
+        sink,
+        renderer=LabelRenderer(),
+        on_display_error=display_errors.append,
+        to_thread=offloader,
+        io_timeout_s=0.02,
+    )
+    await worker.start()
+    await worker.submit(view("listening", partial="blocked"))
+    await offloader.started.wait()
+
+    await asyncio.wait_for(worker.wait_idle(), timeout=0.5)
+    await asyncio.wait_for(worker.close(), timeout=0.5)
+
+    assert offloader.cancelled.is_set()
+    assert sink.close_calls == 0
+    assert "update timed out" in (display_errors[-1] or "")
+    offloader.release.set()
+    for _ in range(10):
+        if all(task is not None and task.done() for task in offloader.calls):
+            break
+        await asyncio.sleep(0)
+    assert all(task is not None and task.done() for task in offloader.calls)
+
+
+@pytest.mark.anyio
+async def test_self_cancelled_offload_cannot_strand_worker_close() -> None:
+    display_errors: list[str | None] = []
+    worker = CaptionDisplayWorker(
+        RecordingSink(),
+        renderer=LabelRenderer(),
+        on_display_error=display_errors.append,
+        to_thread=self_cancelling_offloader,
+        io_timeout_s=0.02,
+    )
+    await worker.start()
+    await worker.submit(view("listening", partial="cancelled child"))
+    await worker.wait_idle()
+
+    await asyncio.wait_for(worker.close(), timeout=0.5)
+
+    assert display_errors
+    assert all("private" not in (message or "") for message in display_errors)
+
+
+@pytest.mark.anyio
+async def test_awaitable_display_error_callback_cannot_block_worker_close() -> None:
+    callback_started = asyncio.Event()
+    callback_release = asyncio.Event()
+
+    async def blocking_callback(message: str | None) -> None:
+        del message
+        callback_started.set()
+        await callback_release.wait()
+
+    worker = CaptionDisplayWorker(
+        RecordingSink(show_failures=1),
+        renderer=LabelRenderer(),
+        on_display_error=blocking_callback,
+        to_thread=immediate_to_thread,
+        io_timeout_s=0.02,
+    )
+    await worker.start()
+    await worker.submit(view("listening", partial="callback blocks"))
+    await callback_started.wait()
+
+    await asyncio.wait_for(worker.wait_idle(), timeout=0.5)
+    await asyncio.wait_for(worker.close(), timeout=0.5)
+    callback_release.set()
 
 
 @pytest.mark.anyio

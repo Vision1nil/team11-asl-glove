@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from importlib import import_module
+from numbers import Real
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -19,6 +22,13 @@ from .captions import CaptionDisplayView
 
 FRAME_WIDTH = 320
 FRAME_HEIGHT = 240
+
+# Provider strings are tailed before any shaping work. This is far beyond the
+# text visible on a 320x240 frame while bounding CPU and memory for bad input.
+MAX_RENDER_TEXT_CHARS = 4_096
+# Prefix searches never shape an unbounded substring, keeping long-word work
+# linear in input length with a small constant upper bound.
+MAX_WORD_FRAGMENT_CHARS = 128
 
 PAPER = (247, 244, 236)
 INK = (27, 30, 35)
@@ -122,7 +132,7 @@ class CaptionFrameRenderer:
             "label": self._load_font(resolved_font, 14),
             "body": self._load_font(resolved_font, 21),
             "partial": self._load_font(resolved_font, 18),
-            "error": self._load_font(resolved_font, 22),
+            "error": self._load_font(resolved_font, 24),
         }
 
     def render(self, view: CaptionDisplayView) -> Image.Image:
@@ -198,10 +208,11 @@ class CaptionFrameRenderer:
         max_width: int | float,
         font_role: FontRole = "body",
     ) -> tuple[str, ...]:
-        """Wrap words by measured pixel width, splitting an overlong word."""
+        """Wrap a bounded newest text tail by measured rendered pixel width."""
         if max_width <= 0:
             raise ValueError("max_width must be positive")
 
+        text = _newest_text_tail(text)
         wrapped: list[str] = []
         paragraphs = text.splitlines() or [text]
         for paragraph in paragraphs:
@@ -235,23 +246,59 @@ class CaptionFrameRenderer:
         font_role: FontRole,
     ) -> tuple[str, ...]:
         pieces: list[str] = []
-        remainder = word
-        while remainder:
-            low = 1
-            high = len(remainder)
-            fitting = 0
-            while low <= high:
-                midpoint = (low + high) // 2
-                if self.measure_text(remainder[:midpoint], font_role=font_role) <= max_width:
-                    fitting = midpoint
-                    low = midpoint + 1
-                else:
-                    high = midpoint - 1
-            if fitting == 0:
-                fitting = 1
-            pieces.append(remainder[:fitting])
-            remainder = remainder[fitting:]
+        current: list[str] = []
+        current_width = 0.0
+        for character in word:
+            character_width = self.measure_text(character, font_role=font_role)
+            if current and (
+                current_width + character_width > max_width
+                or len(current) >= MAX_WORD_FRAGMENT_CHARS
+            ):
+                pieces.extend(
+                    self._verify_word_fragment(
+                        "".join(current),
+                        max_width=max_width,
+                        font_role=font_role,
+                    )
+                )
+                current = []
+                current_width = 0.0
+            current.append(character)
+            current_width += character_width
+        if current:
+            pieces.extend(
+                self._verify_word_fragment(
+                    "".join(current),
+                    max_width=max_width,
+                    font_role=font_role,
+                )
+            )
         return tuple(pieces)
+
+    def _verify_word_fragment(
+        self,
+        fragment: str,
+        *,
+        max_width: int | float,
+        font_role: FontRole,
+    ) -> tuple[str, ...]:
+        if self.measure_text(fragment, font_role=font_role) <= max_width:
+            return (fragment,)
+        if len(fragment) == 1:
+            return (fragment,)
+        midpoint = max(1, len(fragment) // 2)
+        return (
+            *self._verify_word_fragment(
+                fragment[:midpoint],
+                max_width=max_width,
+                font_role=font_role,
+            ),
+            *self._verify_word_fragment(
+                fragment[midpoint:],
+                max_width=max_width,
+                font_role=font_role,
+            ),
+        )
 
     def _centered_layout(
         self,
@@ -310,7 +357,7 @@ class CaptionFrameRenderer:
             color=COBALT,
         )
         finalized_wrapped: list[str] = []
-        for utterance in view.finalized:
+        for utterance in _newest_utterance_tail(view.finalized):
             finalized_wrapped.extend(
                 self.wrap_text(
                     utterance,
@@ -458,7 +505,7 @@ class CaptionFrameRenderer:
                 return ImageFont.truetype(str(font_path), size=size)
             except OSError:
                 pass
-        return ImageFont.load_default()
+        return ImageFont.load_default(size=size)
 
 
 class NoopDisplaySink:
@@ -480,17 +527,28 @@ class ST7789DisplaySink:
         gpio: tuple[object, ...],
         *,
         backlight: object | None,
+        rotation: int,
     ) -> None:
+        if isinstance(rotation, bool) or rotation not in {0, 90, 180, 270}:
+            raise DisplayError("LCD rotation must be one of 0, 90, 180, or 270.")
         self._driver = driver
         self._gpio = gpio
         self._backlight = backlight
+        self._rotation = rotation
         self._closed = False
 
     def show(self, frame: Image.Image) -> None:
         if self._closed:
             raise DisplayError("LCD is already closed.")
+        if frame.mode != "RGB" or frame.size != (FRAME_WIDTH, FRAME_HEIGHT):
+            raise DisplayError("LCD frames must be RGB images sized 320x240.")
+        prepared = frame
+        if self._rotation == 0:
+            prepared = frame.transpose(Image.Transpose.ROTATE_90)
+        elif self._rotation == 180:
+            prepared = frame.transpose(Image.Transpose.ROTATE_270)
         try:
-            self._driver.image(frame)  # type: ignore[attr-defined]
+            self._driver.image(prepared)  # type: ignore[attr-defined]
         except DisplayError:
             raise
         except Exception as exc:
@@ -585,12 +643,55 @@ def create_display_sink(
         _close_gpio(gpio)
         raise DisplayError("LCD initialization failed; check its wiring and settings.") from None
 
-    return ST7789DisplaySink(driver, tuple(gpio), backlight=backlight_gpio)
+    return ST7789DisplaySink(
+        driver,
+        tuple(gpio),
+        backlight=backlight_gpio,
+        rotation=rotation,
+    )
 
 
 ToThread = Callable[..., Awaitable[object]]
 ErrorCallback = Callable[[str | None], object]
 Sleep = Callable[[float], Awaitable[None]]
+
+
+class _DisplayIOTimeout(TimeoutError):
+    pass
+
+
+async def daemon_to_thread(
+    function: Callable[..., object],
+    *args: object,
+) -> object:
+    """Run one blocking operation in a daemon thread.
+
+    Unlike the default asyncio executor, a permanently blocked hardware call
+    here cannot keep the Python process alive during service shutdown.
+    """
+    loop = asyncio.get_running_loop()
+    result: asyncio.Future[object] = loop.create_future()
+
+    def run() -> None:
+        try:
+            value = function(*args)
+        except BaseException as error:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(_finish_future_error, result, error)
+        else:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(_finish_future_value, result, value)
+
+    threading.Thread(
+        target=run,
+        name="asl-glove-lcd-io",
+        daemon=True,
+    ).start()
+    try:
+        return await result
+    except asyncio.CancelledError:
+        result.cancel()
+        raise
 
 
 class CaptionDisplayWorker:
@@ -606,11 +707,19 @@ class CaptionDisplayWorker:
         on_display_error: ErrorCallback | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Sleep = asyncio.sleep,
-        to_thread: ToThread = asyncio.to_thread,
+        to_thread: ToThread = daemon_to_thread,
         partial_redraw_interval: float = 0.25,
+        io_timeout_s: float = 1.0,
     ) -> None:
         if partial_redraw_interval < 0:
             raise ValueError("partial_redraw_interval cannot be negative")
+        if (
+            isinstance(io_timeout_s, bool)
+            or not isinstance(io_timeout_s, Real)
+            or not math.isfinite(io_timeout_s)
+            or io_timeout_s <= 0
+        ):
+            raise ValueError("io_timeout_s must be positive and finite")
         self._sink = sink
         self._renderer = renderer or CaptionFrameRenderer()
         self._on_display_error = on_display_error
@@ -618,12 +727,14 @@ class CaptionDisplayWorker:
         self._sleep = sleep
         self._to_thread = to_thread
         self._partial_redraw_interval = partial_redraw_interval
+        self._io_timeout_s = float(io_timeout_s)
         self._queue: asyncio.Queue[CaptionDisplayView | object] = asyncio.Queue(maxsize=1)
         self._task: asyncio.Task[None] | None = None
         self._last_submitted: CaptionDisplayView | None = None
         self._last_rendered: CaptionDisplayView | None = None
         self._last_render_at: float | None = None
         self._active_error: str | None = None
+        self._sink_io_abandoned = False
         self._closing = False
         self._closed = False
         self._closed_event = asyncio.Event()
@@ -699,9 +810,11 @@ class CaptionDisplayWorker:
                     for _ in range(drained):
                         self._queue.task_done()
         finally:
-            await self._close_sink()
-            self._closed = True
-            self._closed_event.set()
+            try:
+                await self._close_sink()
+            finally:
+                self._closed = True
+                self._closed_event.set()
 
     def _drain_latest(
         self,
@@ -733,9 +846,13 @@ class CaptionDisplayWorker:
     ) -> None:
         if not force and view == self._last_rendered:
             return
+        if self._sink_io_abandoned:
+            return
         try:
-            frame = self._renderer.render(view)  # type: ignore[attr-defined]
-            await self._to_thread(self._sink.show, frame)
+            await self._bounded_offload(self._render_and_show, view)
+        except _DisplayIOTimeout:
+            self._sink_io_abandoned = True
+            await self._set_error("LCD update timed out.")
         except Exception as exc:
             await self._set_error(_safe_failure("LCD update failed", exc))
         else:
@@ -745,10 +862,39 @@ class CaptionDisplayWorker:
         self._last_render_at = self._monotonic()
 
     async def _close_sink(self) -> None:
+        if self._sink_io_abandoned:
+            return
         try:
-            await self._to_thread(self._sink.close)
+            await self._bounded_offload(self._sink.close)
+        except _DisplayIOTimeout:
+            self._sink_io_abandoned = True
+            await self._set_error("LCD shutdown timed out.")
         except Exception as exc:
             await self._set_error(_safe_failure("LCD shutdown failed", exc))
+
+    def _render_and_show(self, view: CaptionDisplayView) -> None:
+        frame = self._renderer.render(view)  # type: ignore[attr-defined]
+        self._sink.show(frame)
+
+    async def _bounded_offload(
+        self,
+        function: Callable[..., object],
+        *args: object,
+    ) -> object:
+        task = asyncio.ensure_future(self._to_thread(function, *args))
+        try:
+            done, _ = await asyncio.wait((task,), timeout=self._io_timeout_s)
+        except asyncio.CancelledError:
+            task.cancel()
+            task.add_done_callback(_consume_task_result)
+            raise
+        if task not in done:
+            task.cancel()
+            task.add_done_callback(_consume_task_result)
+            raise _DisplayIOTimeout
+        if task.cancelled():
+            raise DisplayError("LCD operation was cancelled.")
+        return task.result()
 
     async def _set_error(self, message: str | None) -> None:
         if message == self._active_error:
@@ -760,7 +906,13 @@ class CaptionDisplayWorker:
         try:
             result = callback(message)
             if inspect.isawaitable(result):
-                await result
+                task = asyncio.ensure_future(result)
+                done, _ = await asyncio.wait((task,), timeout=self._io_timeout_s)
+                if task not in done:
+                    task.cancel()
+                    task.add_done_callback(_consume_task_result)
+                elif not task.cancelled():
+                    task.result()
         except Exception:
             return
 
@@ -778,6 +930,26 @@ def _only_partial_changed(
     )
 
 
+def _newest_text_tail(text: str) -> str:
+    if len(text) <= MAX_RENDER_TEXT_CHARS:
+        return text
+    return text[-MAX_RENDER_TEXT_CHARS:]
+
+
+def _newest_utterance_tail(utterances: tuple[str, ...]) -> tuple[str, ...]:
+    remaining = MAX_RENDER_TEXT_CHARS
+    newest_first: list[str] = []
+    for utterance in reversed(utterances):
+        if remaining <= 0:
+            break
+        retained = utterance[-remaining:]
+        if retained:
+            newest_first.append(retained)
+            remaining -= len(retained)
+    newest_first.reverse()
+    return tuple(newest_first)
+
+
 def _close_gpio(gpio: list[object]) -> None:
     for resource in reversed(gpio):
         with suppress(Exception):
@@ -786,3 +958,21 @@ def _close_gpio(gpio: list[object]) -> None:
 
 def _safe_failure(action: str, error: BaseException) -> str:
     return f"{action} ({type(error).__name__})."
+
+
+def _finish_future_value(future: asyncio.Future[object], value: object) -> None:
+    if not future.done():
+        future.set_result(value)
+
+
+def _finish_future_error(
+    future: asyncio.Future[object],
+    error: BaseException,
+) -> None:
+    if not future.done():
+        future.set_exception(error)
+
+
+def _consume_task_result(task: asyncio.Future[object]) -> None:
+    with suppress(asyncio.CancelledError, Exception):
+        task.result()
