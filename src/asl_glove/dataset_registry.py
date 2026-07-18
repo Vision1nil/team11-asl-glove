@@ -684,6 +684,47 @@ def resolve_dataset_revision(
     return matches[0]
 
 
+def dataset_recording_ids(root: Path, dataset_id: str) -> tuple[str, ...]:
+    root_path = _dataset_root(root, create=False)
+    safe_id = _validate_dataset_id(dataset_id)
+    state = _load_dataset_state(root_path, safe_id)
+    return tuple(
+        sorted(
+            {
+                recording_id
+                for revision in state.revisions
+                for recording_id in revision.recording_ids
+            }
+        )
+    )
+
+
+def delete_dataset_storage(
+    root: Path,
+    data_root: Path,
+    dataset_id: str,
+) -> tuple[str, ...]:
+    root_path = _dataset_root(root, create=False)
+    safe_id = _validate_dataset_id(dataset_id)
+    owned_ids = dataset_recording_ids(root_path, safe_id)
+    recording_paths = [Path(data_root) / recording_id for recording_id in owned_ids]
+    for path in recording_paths:
+        if path.parent != Path(data_root) or path.is_symlink() or not path.is_dir():
+            raise DatasetRegistryError(
+                "invalid_recording",
+                f"Owned recording is missing or unsafe: {path.name}",
+            )
+    destination = root_path / safe_id
+    if destination.is_symlink() or not destination.is_dir():
+        raise DatasetRegistryError("dataset_not_found", f"Unknown dataset: {safe_id}")
+    for path in recording_paths:
+        shutil.rmtree(path)
+    shutil.rmtree(destination)
+    _fsync_directory(Path(data_root))
+    _fsync_directory(root_path)
+    return owned_ids
+
+
 def load_active_dataset(root: Path) -> LoadedDataset:
     root_path = _dataset_root(root, create=False)
     pointer = _read_json_object(root_path / "active.json", "active_dataset_missing")

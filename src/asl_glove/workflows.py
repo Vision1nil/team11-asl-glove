@@ -24,8 +24,11 @@ from asl_glove.dataset_registry import (
     activate_dataset,
     append_recording,
     create_dataset,
+    dataset_recording_ids,
+    delete_dataset_storage,
     list_datasets,
     load_active_dataset,
+    load_dataset,
 )
 from asl_glove.features import LEAN_FULL_RANGE_ADC_PROFILE
 from asl_glove.hub import SensorHub
@@ -36,6 +39,7 @@ from asl_glove.model_artifacts import (
     ModelCatalog,
     ModelStatus,
     activate_model,
+    delete_model_artifact,
     inspect_current_model,
     list_models,
     load_current_model,
@@ -379,6 +383,125 @@ class WorkflowCoordinator:
                 "status": entry.status,
                 "dataset_id": entry.dataset_id,
                 "dataset_revision_id": entry.dataset_revision_id,
+            }
+
+    async def delete_saved_model(
+        self,
+        model_id: object,
+        confirmation_model_id: object,
+    ) -> dict[str, str]:
+        if not isinstance(model_id, str) or not isinstance(confirmation_model_id, str):
+            raise WorkflowError("invalid_model_id", "Model ID must be text")
+        if confirmation_model_id != model_id:
+            raise WorkflowError(
+                "confirmation_mismatch",
+                "Type the exact model ID to confirm deletion",
+            )
+        async with self._guard:
+            self._ensure_open()
+            if self._active_task is not None:
+                raise self._busy_error()
+            try:
+                await asyncio.to_thread(
+                    delete_model_artifact,
+                    self._model_root,
+                    model_id,
+                    LEAN_FULL_RANGE_ADC_PROFILE,
+                )
+            except ModelArtifactError as exc:
+                code = "saved_model_not_found" if exc.code == "model_missing" else exc.code
+                raise WorkflowError(code, str(exc)) from exc
+            await self._refresh_catalog_locked()
+            return {"deleted_model_id": model_id}
+
+    async def delete_named_dataset(
+        self,
+        dataset_id: object,
+        confirmation_display_name: object,
+    ) -> dict[str, object]:
+        if not isinstance(dataset_id, str) or not isinstance(
+            confirmation_display_name,
+            str,
+        ):
+            raise WorkflowError("invalid_dataset_id", "Dataset deletion values must be text")
+        async with self._guard:
+            self._ensure_open()
+            if self._active_task is not None:
+                raise self._busy_error()
+            if self._dataset_root is None or self._active_dataset is None:
+                raise WorkflowError(
+                    "dataset_registry_unavailable",
+                    "Named datasets are not configured",
+                )
+            try:
+                target = await asyncio.to_thread(
+                    load_dataset,
+                    self._dataset_root,
+                    dataset_id,
+                )
+            except DatasetRegistryError as exc:
+                raise WorkflowError(exc.code, str(exc)) from exc
+            if confirmation_display_name != target.metadata.display_name:
+                raise WorkflowError(
+                    "confirmation_mismatch",
+                    "Type the exact dataset name to confirm deletion",
+                )
+            owned_ids = await asyncio.to_thread(
+                dataset_recording_ids,
+                self._dataset_root,
+                dataset_id,
+            )
+            model_catalog = await asyncio.to_thread(
+                list_models,
+                self._model_root,
+                self._dataset_root,
+                self._data_root,
+                LEAN_FULL_RANGE_ADC_PROFILE,
+            )
+            dependent_models = tuple(
+                item.model_id for item in model_catalog.models if item.dataset_id == dataset_id
+            )
+            was_active = self._active_dataset.metadata.dataset_id == dataset_id
+            replacement: LoadedDataset | None = None
+            if was_active:
+                metadata = await asyncio.to_thread(
+                    create_dataset,
+                    self._dataset_root,
+                    "New dataset",
+                )
+                replacement = await asyncio.to_thread(
+                    activate_dataset,
+                    self._dataset_root,
+                    metadata.dataset_id,
+                )
+            for model_id in dependent_models:
+                await asyncio.to_thread(
+                    delete_model_artifact,
+                    self._model_root,
+                    model_id,
+                    LEAN_FULL_RANGE_ADC_PROFILE,
+                )
+            try:
+                await asyncio.to_thread(
+                    delete_dataset_storage,
+                    self._dataset_root,
+                    self._data_root,
+                    dataset_id,
+                )
+            except DatasetRegistryError as exc:
+                raise WorkflowError(exc.code, str(exc)) from exc
+            if replacement is not None:
+                self._active_dataset = replacement
+            self._session_id = None
+            self._session_dataset_id = None
+            await self._refresh_catalog_locked()
+            return {
+                "deleted_dataset_id": dataset_id,
+                "replacement_dataset_id": (
+                    replacement.metadata.dataset_id if replacement is not None else None
+                ),
+                "deleted_recording_count": len(owned_ids),
+                "deleted_model_count": len(dependent_models),
             }
 
     async def create_session(self) -> str:

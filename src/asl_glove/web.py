@@ -47,6 +47,18 @@ class ActivateModelRequest(BaseModel):
     model_id: str
 
 
+class DeleteModelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    confirmation_model_id: str
+
+
+class DeleteDatasetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    confirmation_display_name: str
+
+
 def create_app(
     *,
     hub: SensorHub | None = None,
@@ -135,6 +147,7 @@ def create_app(
             "invalid_dataset_id",
             "invalid_display_name",
             "invalid_model_id",
+            "confirmation_mismatch",
         }:
             status_code = http_status.HTTP_422_UNPROCESSABLE_CONTENT
         elif exc.code in {"dataset_not_found", "saved_model_not_found"}:
@@ -215,6 +228,32 @@ def create_app(
     async def activate_saved_model(request: ActivateModelRequest) -> dict[str, object]:
         try:
             return await configured_workflow().activate_saved_model(request.model_id)
+        except WorkflowError as exc:
+            raise workflow_http_error(exc) from exc
+
+    @app.delete("/api/models/{model_id}")
+    async def delete_saved_model(
+        model_id: str,
+        request: DeleteModelRequest,
+    ) -> dict[str, str]:
+        try:
+            return await configured_workflow().delete_saved_model(
+                model_id,
+                request.confirmation_model_id,
+            )
+        except WorkflowError as exc:
+            raise workflow_http_error(exc) from exc
+
+    @app.delete("/api/datasets/{dataset_id}")
+    async def delete_named_dataset(
+        dataset_id: str,
+        request: DeleteDatasetRequest,
+    ) -> dict[str, object]:
+        try:
+            return await configured_workflow().delete_named_dataset(
+                dataset_id,
+                request.confirmation_display_name,
+            )
         except WorkflowError as exc:
             raise workflow_http_error(exc) from exc
 

@@ -245,3 +245,93 @@ def test_missing_saved_model_activation_is_404(tmp_path: Path) -> None:
         )
 
     assert missing.status_code == 404
+
+
+def test_delete_active_model_requires_exact_confirmation_and_clears_pointer(
+    tmp_path: Path,
+) -> None:
+    runtime = build_legacy_runtime(tmp_path / "legacy-delete-model")
+    dataset_root = runtime.root / "datasets"
+    migrate_legacy_runtime(
+        data_root=runtime.recording_root,
+        dataset_root=dataset_root,
+        model_root=runtime.model_root,
+        apply=True,
+    )
+    hub = SensorHub()
+    coordinator = WorkflowCoordinator(
+        hub=hub,
+        capture=FakeCapture(),
+        data_root=runtime.recording_root,
+        model_root=runtime.model_root,
+        dataset_root=dataset_root,
+    )
+    app = create_app(hub=hub, workflow=coordinator)
+
+    with TestClient(app) as client:
+        model_id = client.get("/api/models").json()["active_model_id"]
+        rejected = client.request(
+            "DELETE",
+            f"/api/models/{model_id}",
+            json={"confirmation_model_id": "wrong"},
+        )
+        deleted = client.request(
+            "DELETE",
+            f"/api/models/{model_id}",
+            json={"confirmation_model_id": model_id},
+        )
+        status = client.get("/api/model")
+
+    assert rejected.status_code == 422
+    assert deleted.status_code == 200
+    assert deleted.json() == {"deleted_model_id": model_id}
+    assert status.json()["status"] == "missing"
+    assert not (runtime.model_root / model_id).exists()
+    assert not (runtime.model_root / "current.json").exists()
+
+
+def test_delete_active_dataset_cascades_and_activates_empty_replacement(
+    tmp_path: Path,
+) -> None:
+    runtime = build_legacy_runtime(tmp_path / "legacy-delete-dataset")
+    dataset_root = runtime.root / "datasets"
+    migrate_legacy_runtime(
+        data_root=runtime.recording_root,
+        dataset_root=dataset_root,
+        model_root=runtime.model_root,
+        apply=True,
+    )
+    hub = SensorHub()
+    coordinator = WorkflowCoordinator(
+        hub=hub,
+        capture=FakeCapture(),
+        data_root=runtime.recording_root,
+        model_root=runtime.model_root,
+        dataset_root=dataset_root,
+    )
+    app = create_app(hub=hub, workflow=coordinator)
+
+    with TestClient(app) as client:
+        active = client.get("/api/datasets").json()["datasets"][0]
+        rejected = client.request(
+            "DELETE",
+            f"/api/datasets/{active['dataset_id']}",
+            json={"confirmation_display_name": "wrong"},
+        )
+        deleted = client.request(
+            "DELETE",
+            f"/api/datasets/{active['dataset_id']}",
+            json={"confirmation_display_name": active["display_name"]},
+        )
+        datasets = client.get("/api/datasets").json()
+        model = client.get("/api/model").json()
+
+    assert rejected.status_code == 422
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted_dataset_id"] == active["dataset_id"]
+    assert deleted.json()["replacement_dataset_id"] == datasets["active_dataset_id"]
+    assert len(datasets["datasets"]) == 1
+    assert datasets["datasets"][0]["total"] == 0
+    assert model["status"] == "missing"
+    assert not (dataset_root / active["dataset_id"]).exists()
+    assert not any(runtime.recording_root.iterdir())

@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -164,6 +165,14 @@ def _runtime_contract() -> RuntimeContract:
 
 def _sha256(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _valid_sha256(value: object) -> bool:
@@ -882,6 +891,40 @@ def activate_model(
     )
 
 
+def delete_model_artifact(
+    root: str | Path,
+    model_id: str,
+    profile: CalibrationProfile,
+) -> bool:
+    root_path = _model_root(root, create=False)
+    safe_id = _validate_model_id(model_id)
+    directory = root_path / safe_id
+    if directory.is_symlink() or not directory.is_dir():
+        raise ModelArtifactError("model_missing", f"Unknown model: {safe_id}")
+    active_id = _active_model_id(root_path, profile)
+    was_active = active_id == safe_id
+    staged = root_path / f".deleting-{safe_id}-{uuid.uuid4().hex}"
+    os.replace(directory, staged)
+    try:
+        if was_active:
+            pointer = root_path / "current.json"
+            if pointer.is_symlink() or not pointer.is_file():
+                raise ModelArtifactError(
+                    "model_incompatible",
+                    "Active model pointer is unsafe",
+                )
+            pointer.unlink()
+            _fsync_directory(root_path)
+        shutil.rmtree(staged)
+        _fsync_directory(root_path)
+    except Exception:
+        if staged.exists() and not directory.exists():
+            os.replace(staged, directory)
+            _fsync_directory(root_path)
+        raise
+    return was_active
+
+
 def _validate_training_result(result: TrainingResult) -> None:
     _validate_loaded_estimator(result.model)
     all_items = (*result.split.train, *result.split.holdout)
@@ -1039,6 +1082,7 @@ __all__ = [
     "ModelManifest",
     "ModelStatus",
     "activate_model",
+    "delete_model_artifact",
     "inspect_current_model",
     "inspect_model",
     "list_models",
