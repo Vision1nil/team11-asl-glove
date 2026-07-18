@@ -17,7 +17,16 @@ DashboardState = dict[str, Any]
 LOGGER = logging.getLogger(__name__)
 SOURCE_STATE_KEYS = ("source", "transport", "packet")
 OPERATIONAL_STATE_KEYS = frozenset(
-    ("calibration", "captions", "collection", "dataset", "model", "prediction", "workflow")
+    (
+        "calibration",
+        "captions",
+        "collection",
+        "dataset",
+        "model",
+        "motion",
+        "prediction",
+        "workflow",
+    )
 )
 
 
@@ -103,6 +112,42 @@ def default_dashboard_state() -> DashboardState:
             "message": "Ready",
             "error_code": None,
         },
+        "motion": {
+            "available": False,
+            "session_id": None,
+            "dataset": {
+                "counts": {"MILK": 0, "NEUTRAL": 0, "OTHER": 0},
+                "total": 0,
+                "fingerprint": None,
+                "issues": [],
+                "minimum_per_class": 5,
+                "ready_for_training": False,
+            },
+            "model": {
+                "status": "missing",
+                "code": "model_missing",
+                "model_id": None,
+                "message": "No wrist-motion model loaded",
+                "metrics": None,
+            },
+            "prediction": {
+                "label": None,
+                "best_label": None,
+                "confidence": None,
+                "probabilities": {"MILK": 0.0, "NEUTRAL": 0.0, "OTHER": 0.0},
+            },
+            "workflow": {
+                "status": "idle",
+                "operation": None,
+                "operation_id": None,
+                "phase": None,
+                "sample_count": 0,
+                "required_count": 30,
+                "remaining_ms": 0,
+                "message": "Wrist motion is not configured",
+                "error_code": None,
+            },
+        },
         "captions": default_caption_dashboard_state(),
     }
 
@@ -110,12 +155,20 @@ def default_dashboard_state() -> DashboardState:
 def _packet_state(packet: SensorPacket | None) -> dict[str, object] | None:
     if packet is None:
         return None
-    return {
+    state: dict[str, object] = {
         "boot_id": packet.boot_id,
         "sequence": packet.sequence,
         "timestamp_ms": packet.timestamp_ms,
         "flex": list(packet.flex),
     }
+    if packet.schema_version == 2:
+        state |= {
+            "schema_version": packet.schema_version,
+            "capture_id": packet.capture_id,
+            "gyro_mdps": list(packet.gyro_mdps or ()),
+            "angle_mdeg": list(packet.angle_mdeg or ()),
+        }
+    return state
 
 
 def source_dashboard_state(snapshot: SourceSnapshot) -> DashboardState:
@@ -139,6 +192,20 @@ def source_dashboard_state(snapshot: SourceSnapshot) -> DashboardState:
     }
     state["packet"] = _packet_state(stream.last_packet)
     return state
+
+
+def _deep_merge(
+    existing: Mapping[str, Any],
+    patch: Mapping[str, Any],
+) -> dict[str, Any]:
+    merged = deepcopy(dict(existing))
+    for key, value in patch.items():
+        current = merged.get(key)
+        if isinstance(current, Mapping) and isinstance(value, Mapping):
+            merged[key] = _deep_merge(current, value)
+        else:
+            merged[key] = deepcopy(value)
+    return merged
 
 
 class SensorHub:
@@ -195,7 +262,7 @@ class SensorHub:
             return self._version
 
     async def patch_sections(self, **sections: Mapping[str, Any]) -> int:
-        """Shallow-merge selected operational sections in one atomic update."""
+        """Merge selected operational sections in one atomic update."""
         for name, values in sections.items():
             if name not in OPERATIONAL_STATE_KEYS:
                 raise ValueError(f"cannot patch section {name!r}")
@@ -206,7 +273,10 @@ class SensorHub:
         async with self._condition:
             updated = deepcopy(self._state)
             for name, values in patches.items():
-                updated[name] = updated[name] | values
+                if name == "motion":
+                    updated[name] = _deep_merge(updated[name], values)
+                else:
+                    updated[name] = updated[name] | values
             if updated == self._state:
                 return self._version
             self._state = updated

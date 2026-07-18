@@ -1,8 +1,12 @@
+import time
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
 
 import pytest
 import serial
 
+import asl_glove.sources as sources_module
 from asl_glove.protocol import UINT32_MAX, SensorPacket
 from asl_glove.settings import Settings
 from asl_glove.sources import (
@@ -28,6 +32,20 @@ def wire_line(
     ).encode()
 
 
+def motion_wire_line(
+    sequence: int,
+    *,
+    capture_id: int,
+    boot_id: int = 7,
+) -> bytes:
+    return (
+        f'{{"schema_version":2,"message_type":"sample","boot_id":{boot_id},'
+        f'"sequence":{sequence},"timestamp_ms":{sequence * 20},'
+        f'"capture_id":{capture_id},"flex":[100,200,300,400,500],'
+        '"gyro_mdps":[-10,20,30],"angle_mdeg":[-40,50,60]}\n'
+    ).encode()
+
+
 class FakeClock:
     def __init__(self, now: float = 0.0) -> None:
         self.now = now
@@ -44,11 +62,27 @@ class FakeSerial:
         self.lines = list(lines or [])
         self.closed = False
         self.read_error: Exception | None = None
+        self.write_error: Exception | None = None
+        self.write_result: int | None = None
+        self.writes: list[bytes] = []
+        self.flush_calls = 0
+        self.on_write: Callable[[bytes], None] | None = None
 
     def readline(self) -> bytes:
         if self.read_error is not None:
             raise self.read_error
         return self.lines.pop(0) if self.lines else b""
+
+    def write(self, data: bytes) -> int:
+        if self.write_error is not None:
+            raise self.write_error
+        self.writes.append(data)
+        if self.on_write is not None:
+            self.on_write(data)
+        return len(data) if self.write_result is None else self.write_result
+
+    def flush(self) -> None:
+        self.flush_calls += 1
 
     def close(self) -> None:
         self.closed = True
@@ -65,6 +99,36 @@ class SerialFactory:
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
+
+
+def start_motion_preparation(
+    source: SerialSensorSource,
+    *,
+    timeout_s: float = 0.25,
+) -> tuple[ThreadPoolExecutor, Future[int]]:
+    executor = ThreadPoolExecutor(max_workers=1)
+    entered = Event()
+
+    def prepare() -> int:
+        entered.set()
+        return source.prepare_motion_capture(timeout_s=timeout_s)
+
+    future = executor.submit(prepare)
+    assert entered.wait(timeout=0.5)
+    return executor, future
+
+
+def read_until_command(
+    source: SerialSensorSource,
+    fake_serial: FakeSerial,
+    *,
+    expected_count: int = 1,
+) -> None:
+    deadline = time.monotonic() + 0.5
+    while len(fake_serial.writes) < expected_count and time.monotonic() < deadline:
+        source.read_packet()
+        time.sleep(0.001)
+    assert len(fake_serial.writes) >= expected_count
 
 
 def test_tracker_counts_malformed_lines_without_crashing() -> None:
@@ -158,6 +222,140 @@ def test_serial_source_opens_expected_port_and_reads_real_packet() -> None:
     ]
     assert source.connected is True
     assert source.is_simulated is False
+
+
+def test_motion_preparation_queues_exact_commands_on_the_open_serial_reader() -> None:
+    fake_serial = FakeSerial([motion_wire_line(1, capture_id=0)])
+    factory = SerialFactory([fake_serial])
+    source = SerialSensorSource(
+        port="/dev/serial/by-id/esp32",
+        serial_factory=factory,
+    )
+    assert source.read_packet() is not None
+
+    def acknowledge(data: bytes) -> None:
+        token = int(data.removeprefix(b"CAPTURE_START ").rstrip(b"\n"))
+        fake_serial.lines.append(motion_wire_line(len(fake_serial.writes) + 1, capture_id=token))
+
+    fake_serial.on_write = acknowledge
+    tokens: list[int] = []
+    for _ in range(2):
+        executor, future = start_motion_preparation(source)
+        try:
+            assert len(fake_serial.writes) == len(tokens)
+            read_until_command(
+                source,
+                fake_serial,
+                expected_count=len(tokens) + 1,
+            )
+            packet = source.read_packet()
+            token = future.result(timeout=1.0)
+        finally:
+            executor.shutdown(wait=True)
+        assert packet is not None and packet.capture_id == token
+        tokens.append(token)
+
+    assert all(token != 0 for token in tokens)
+    assert tokens[0] != tokens[1]
+    assert fake_serial.writes == [f"CAPTURE_START {token}\n".encode() for token in tokens]
+    assert fake_serial.flush_calls == 2
+    assert len(factory.calls) == 1
+
+
+def test_default_motion_token_does_not_restart_at_one_with_the_r4_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    generated_tokens = iter((1, 9_001, 1, 9_002))
+    monkeypatch.setattr(
+        sources_module,
+        "_random_motion_capture_token",
+        lambda: next(generated_tokens),
+    )
+
+    observed: list[int] = []
+    for _ in range(2):
+        fake_serial = FakeSerial([motion_wire_line(1, capture_id=1)])
+        source = SerialSensorSource(
+            port="/dev/serial/by-id/esp32",
+            serial_factory=SerialFactory([fake_serial]),
+        )
+        assert source.read_packet() is not None
+
+        def acknowledge(
+            data: bytes,
+            serial_connection: FakeSerial = fake_serial,
+        ) -> None:
+            token = int(data.removeprefix(b"CAPTURE_START ").rstrip(b"\n"))
+            serial_connection.lines.append(motion_wire_line(2, capture_id=token))
+
+        fake_serial.on_write = acknowledge
+        executor, future = start_motion_preparation(source)
+        try:
+            read_until_command(source, fake_serial)
+            assert source.read_packet() is not None
+            observed.append(future.result(timeout=1.0))
+        finally:
+            executor.shutdown(wait=True)
+
+    assert observed == [9_001, 9_002]
+    assert 1 not in observed
+
+
+def test_motion_preparation_does_not_accept_an_ack_from_a_new_boot() -> None:
+    fake_serial = FakeSerial([motion_wire_line(1, capture_id=0, boot_id=7)])
+    source = SerialSensorSource(
+        port="/dev/ttyUSB0",
+        serial_factory=SerialFactory([fake_serial]),
+    )
+    assert source.read_packet() is not None
+
+    def acknowledge_from_new_boot(data: bytes) -> None:
+        token = int(data.removeprefix(b"CAPTURE_START ").rstrip(b"\n"))
+        fake_serial.lines.append(motion_wire_line(2, capture_id=token, boot_id=8))
+
+    fake_serial.on_write = acknowledge_from_new_boot
+    executor, future = start_motion_preparation(source, timeout_s=0.03)
+    try:
+        read_until_command(source, fake_serial)
+        source.read_packet()
+        with pytest.raises(SensorSourceError):
+            future.result(timeout=1.0)
+    finally:
+        executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("failure", ["short_write", "disconnect", "timeout"])
+def test_motion_preparation_reports_write_disconnect_and_timeout_errors(failure: str) -> None:
+    fake_serial = FakeSerial([motion_wire_line(1, capture_id=0)])
+    source = SerialSensorSource(
+        port="/dev/ttyUSB0",
+        serial_factory=SerialFactory([fake_serial]),
+    )
+    assert source.read_packet() is not None
+    if failure == "short_write":
+        fake_serial.write_result = 1
+    elif failure == "disconnect":
+        fake_serial.read_error = serial.SerialException("unplugged")
+
+    executor, future = start_motion_preparation(source, timeout_s=0.03)
+    try:
+        read_until_command(source, fake_serial)
+        assert source.read_packet() is None
+        with pytest.raises(SensorSourceError):
+            future.result(timeout=1.0)
+    finally:
+        executor.shutdown(wait=True)
+
+
+def test_motion_preparation_never_opens_a_port_or_falls_back_to_demo() -> None:
+    factory = SerialFactory([FakeSerial()])
+    source = SerialSensorSource(port="/dev/ttyUSB0", serial_factory=factory)
+
+    with pytest.raises(SensorSourceError, match=r"connect|open"):
+        source.prepare_motion_capture(timeout_s=0.01)
+
+    assert factory.calls == []
+    assert not hasattr(DemoSensorSource(), "prepare_motion_capture")
 
 
 def test_serial_open_failure_waits_for_bounded_retry_without_demo_fallback() -> None:

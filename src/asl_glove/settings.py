@@ -136,6 +136,55 @@ def _required_absolute_path(name: str, value: object | None) -> Path:
     return path
 
 
+def _optional_absolute_path_pair(
+    first_name: str,
+    first_value: object | None,
+    second_name: str,
+    second_value: object | None,
+) -> tuple[Path | None, Path | None]:
+    first_text = _text(first_value)
+    second_text = _text(second_value)
+    if bool(first_text) != bool(second_text):
+        raise SettingsError(f"{first_name} and {second_name} must be configured together")
+    if not first_text:
+        return None, None
+    return (
+        _required_absolute_path(first_name, first_text),
+        _required_absolute_path(second_name, second_text),
+    )
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    try:
+        normalized_first = first.resolve(strict=False)
+        normalized_second = second.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise SettingsError(f"Could not normalize storage roots: {exc}") from exc
+    return (
+        normalized_first == normalized_second
+        or normalized_first.is_relative_to(normalized_second)
+        or normalized_second.is_relative_to(normalized_first)
+    )
+
+
+def _validate_motion_root_isolation(
+    *,
+    static_roots: tuple[Path, ...],
+    motion_data_root: Path | None,
+    motion_model_root: Path | None,
+) -> None:
+    if motion_data_root is None or motion_model_root is None:
+        return
+    if _paths_overlap(motion_data_root, motion_model_root) or any(
+        _paths_overlap(motion_root, static_root)
+        for motion_root in (motion_data_root, motion_model_root)
+        for static_root in static_roots
+    ):
+        raise SettingsError(
+            "Motion storage roots must not overlap static storage roots or each other"
+        )
+
+
 def _parse_flex_pins(values: Mapping[str, object]) -> tuple[int, int, int, int, int] | None:
     raw = tuple(_text(values.get(name)) for name in FLEX_PIN_NAMES)
     configured = tuple(bool(value) for value in raw)
@@ -165,6 +214,8 @@ class Settings:
     data_root: Path
     dataset_root: Path
     model_root: Path
+    motion_data_root: Path | None = None
+    motion_model_root: Path | None = None
     sensor_source: str = "serial"
     serial_port: str | None = None
     serial_baud: int = 115200
@@ -207,6 +258,18 @@ class Settings:
             _required_absolute_path("DATASET_ROOT", raw_dataset_root)
             if raw_dataset_root
             else data_root.parent / "datasets"
+        )
+        model_root = _required_absolute_path("MODEL_ROOT", values.get("MODEL_ROOT"))
+        motion_data_root, motion_model_root = _optional_absolute_path_pair(
+            "MOTION_DATA_ROOT",
+            values.get("MOTION_DATA_ROOT"),
+            "MOTION_MODEL_ROOT",
+            values.get("MOTION_MODEL_ROOT"),
+        )
+        _validate_motion_root_isolation(
+            static_roots=(data_root, dataset_root, model_root),
+            motion_data_root=motion_data_root,
+            motion_model_root=motion_model_root,
         )
 
         caption_delay = _text(values.get("CAPTION_DELAY")) or "low"
@@ -261,7 +324,9 @@ class Settings:
         return cls(
             data_root=data_root,
             dataset_root=dataset_root,
-            model_root=_required_absolute_path("MODEL_ROOT", values.get("MODEL_ROOT")),
+            model_root=model_root,
+            motion_data_root=motion_data_root,
+            motion_model_root=motion_model_root,
             sensor_source=source,
             serial_port=_text(values.get("SERIAL_PORT")) or None,
             serial_baud=_positive_int("SERIAL_BAUD", values.get("SERIAL_BAUD"), 115200),

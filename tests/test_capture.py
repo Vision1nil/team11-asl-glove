@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import FrozenInstanceError
+from threading import Event, get_ident
 
 import pytest
 
@@ -19,6 +20,7 @@ from asl_glove.capture import (
 from asl_glove.hub import SensorHub, default_dashboard_state
 from asl_glove.packet_feed import PacketEnvelope, PacketFeed, PacketFeedClosed, PacketFeedOverrun
 from asl_glove.protocol import UINT32_MAX, SensorPacket
+from asl_glove.sources import SensorSourceError
 
 CLOCK_START = 100.0
 CAPTURE_START = CLOCK_START + COUNTDOWN_S
@@ -39,6 +41,24 @@ def packet(
     )
 
 
+def motion_packet(
+    sequence: int,
+    *,
+    capture_id: int,
+    boot_id: int = 7,
+) -> SensorPacket:
+    return SensorPacket(
+        schema_version=2,
+        boot_id=boot_id,
+        sequence=sequence,
+        timestamp_ms=sequence * 20,
+        flex=(100, 200, 300, 400, 500),
+        capture_id=capture_id,
+        gyro_mdps=(-10, 20, 30),
+        angle_mdeg=(-40, 50, 60),
+    )
+
+
 def dashboard_state(
     current: SensorPacket | None = None,
     *,
@@ -52,16 +72,26 @@ def dashboard_state(
         "last_error": None,
     }
     current = packet(0) if current is None and connected and not stale else current
-    state["packet"] = (
-        None
-        if current is None
-        else {
+    if current is None:
+        state["packet"] = None
+    elif current.schema_version == 1:
+        state["packet"] = {
             "boot_id": current.boot_id,
             "sequence": current.sequence,
             "timestamp_ms": current.timestamp_ms,
             "flex": list(current.flex),
         }
-    )
+    else:
+        state["packet"] = {
+            "schema_version": current.schema_version,
+            "boot_id": current.boot_id,
+            "sequence": current.sequence,
+            "timestamp_ms": current.timestamp_ms,
+            "capture_id": current.capture_id,
+            "flex": list(current.flex),
+            "gyro_mdps": list(current.gyro_mdps or ()),
+            "angle_mdeg": list(current.angle_mdeg or ()),
+        }
     return state
 
 
@@ -107,10 +137,11 @@ class ScriptedFeed:
         self.wait_calls: list[tuple[int, float]] = []
         self.on_return = on_return or {}
         self.on_empty = on_empty
+        self.latest_cursor = 0
 
     async def mark(self) -> int:
         self.mark_times.append(self.clock())
-        return 0
+        return self.latest_cursor
 
     async def wait_next(self, *, after_cursor: int, not_before: float) -> PacketEnvelope:
         self.wait_calls.append((after_cursor, not_before))
@@ -123,6 +154,7 @@ class ScriptedFeed:
             hook = self.on_return.get(event.cursor)
             if hook is not None:
                 await hook()
+            self.latest_cursor = event.cursor
             return event
         if self.on_empty is not None:
             await self.on_empty()
@@ -203,6 +235,36 @@ class ProgressLog:
         self.events.append(progress)
 
 
+class MotionPreparer:
+    def __init__(
+        self,
+        token: int,
+        *,
+        order: list[str] | None = None,
+        error: SensorSourceError | None = None,
+        blocker: Event | None = None,
+    ) -> None:
+        self.token = token
+        self.order = order
+        self.error = error
+        self.blocker = blocker
+        self.calls: list[float] = []
+        self.thread_ids: list[int] = []
+        self.entered = Event()
+
+    def prepare_motion_capture(self, timeout_s: float) -> int:
+        self.calls.append(timeout_s)
+        self.thread_ids.append(get_ident())
+        self.entered.set()
+        if self.order is not None:
+            self.order.append("prepare")
+        if self.blocker is not None:
+            assert self.blocker.wait(timeout=1.0)
+        if self.error is not None:
+            raise self.error
+        return self.token
+
+
 def envelopes(
     *,
     capture_start: float = CAPTURE_START,
@@ -216,6 +278,22 @@ def envelopes(
                 capture_start + index * SAMPLE_INTERVAL_S + (jitter(index) if jitter else 0)
             ),
             packet=packet(index, boot_id=boot_id),
+        )
+        for index in range(1, REQUIRED_SAMPLES + 1)
+    ]
+
+
+def motion_envelopes(
+    *,
+    capture_id: int,
+    first_cursor: int = 2,
+    capture_start: float = CAPTURE_START,
+) -> list[PacketEnvelope]:
+    return [
+        PacketEnvelope(
+            cursor=first_cursor + index - 1,
+            received_at=capture_start + index * SAMPLE_INTERVAL_S,
+            packet=motion_packet(first_cursor + index - 1, capture_id=capture_id),
         )
         for index in range(1, REQUIRED_SAMPLES + 1)
     ]
@@ -246,6 +324,194 @@ def test_capture_contract_constants_are_fixed_for_the_lean_prototype() -> None:
     assert SAMPLE_INTERVAL_S == 0.1
     assert REQUIRED_SAMPLES == 30
     assert PACKET_GRACE_S == 0.25
+
+
+@pytest.mark.anyio
+async def test_v2_capture_resets_before_marking_and_keeps_only_matching_token() -> None:
+    token = 41
+    order: list[str] = []
+
+    async def note_stale() -> None:
+        order.append("stale")
+
+    async def note_ack() -> None:
+        order.append("ack")
+
+    async def progress(event: CaptureProgress) -> None:
+        if event.phase == "countdown":
+            order.append("countdown")
+        elif event.sample_count == 0:
+            order.append("recording")
+
+    clock = ManualClock()
+    feed = ScriptedFeed(
+        [
+            PacketEnvelope(1, CAPTURE_START, motion_packet(1, capture_id=token - 1)),
+            PacketEnvelope(2, CAPTURE_START, motion_packet(2, capture_id=token)),
+            *motion_envelopes(capture_id=token, first_cursor=3),
+        ],
+        clock,
+        on_return={1: note_stale, 2: note_ack},
+    )
+    original_mark = feed.mark
+
+    async def ordered_mark() -> int:
+        order.append("mark")
+        return await original_mark()
+
+    feed.mark = ordered_mark  # type: ignore[method-assign]
+    preparer = MotionPreparer(token, order=order)
+    capture = CaptureController(
+        feed,
+        SensorHub(dashboard_state(motion_packet(0, capture_id=0))),
+        required_schema_version=2,
+        motion_preparer=preparer,
+        monotonic=clock,
+        sleep=clock.sleep,
+        wait_for=ManualWaitFor(clock),
+    )
+    event_loop_thread = get_ident()
+
+    window = await capture.capture_window(on_progress=progress)
+
+    assert order[:6] == ["countdown", "prepare", "stale", "ack", "mark", "recording"]
+    assert preparer.calls == [1.5]
+    assert preparer.thread_ids != [event_loop_thread]
+    assert feed.mark_times == [CAPTURE_START]
+    assert len(window.packets) == REQUIRED_SAMPLES
+    assert {item.capture_id for item in window.packets} == {token}
+    assert {item.schema_version for item in window.packets} == {2}
+
+
+@pytest.mark.anyio
+async def test_v1_capture_never_invokes_an_available_motion_preparer() -> None:
+    clock = ManualClock()
+    preparer = MotionPreparer(41)
+    capture = CaptureController(
+        ScriptedFeed(envelopes(), clock),
+        SensorHub(dashboard_state()),
+        motion_preparer=preparer,
+        monotonic=clock,
+        sleep=clock.sleep,
+        wait_for=ManualWaitFor(clock),
+    )
+
+    window = await capture.capture_window()
+
+    assert len(window.packets) == REQUIRED_SAMPLES
+    assert preparer.calls == []
+
+
+@pytest.mark.anyio
+async def test_v2_capture_rejects_v1_readiness_before_sending_a_command() -> None:
+    clock = ManualClock()
+    preparer = MotionPreparer(41)
+    capture = CaptureController(
+        ScriptedFeed([], clock),
+        SensorHub(dashboard_state()),
+        required_schema_version=2,
+        motion_preparer=preparer,
+        monotonic=clock,
+        sleep=clock.sleep,
+        wait_for=ManualWaitFor(clock),
+    )
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "sensor_schema_mismatch"
+    assert preparer.calls == []
+    assert clock.sleep_calls == []
+
+
+@pytest.mark.anyio
+async def test_v2_capture_fails_if_the_token_changes_after_acknowledgment() -> None:
+    token = 41
+    clock = ManualClock()
+    feed = ScriptedFeed(
+        [
+            PacketEnvelope(1, CAPTURE_START, motion_packet(1, capture_id=token)),
+            PacketEnvelope(
+                2,
+                CAPTURE_START + SAMPLE_INTERVAL_S,
+                motion_packet(2, capture_id=token + 1),
+            ),
+        ],
+        clock,
+    )
+    capture = CaptureController(
+        feed,
+        SensorHub(dashboard_state(motion_packet(0, capture_id=0))),
+        required_schema_version=2,
+        motion_preparer=MotionPreparer(token),
+        monotonic=clock,
+        sleep=clock.sleep,
+        wait_for=ManualWaitFor(clock),
+    )
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert "token" in caught.value.code
+    assert not hasattr(caught.value, "samples")
+
+
+@pytest.mark.anyio
+async def test_v2_capture_maps_preparation_errors_without_marking_the_feed() -> None:
+    clock = ManualClock()
+    feed = ScriptedFeed([], clock)
+    capture = CaptureController(
+        feed,
+        SensorHub(dashboard_state(motion_packet(0, capture_id=0))),
+        required_schema_version=2,
+        motion_preparer=MotionPreparer(
+            41,
+            error=SensorSourceError("capture acknowledgement timed out"),
+        ),
+        monotonic=clock,
+        sleep=clock.sleep,
+        wait_for=ManualWaitFor(clock),
+    )
+
+    with pytest.raises(CaptureError) as caught:
+        await capture.capture_window()
+
+    assert caught.value.code == "motion_prepare_failed"
+    assert feed.mark_times == []
+
+
+@pytest.mark.anyio
+async def test_capture_waits_for_the_shared_operation_lock() -> None:
+    token = 41
+    clock = ManualClock()
+    preparer = MotionPreparer(token)
+    shared_lock = asyncio.Lock()
+    await shared_lock.acquire()
+    capture = CaptureController(
+        ScriptedFeed(
+            [
+                PacketEnvelope(1, CAPTURE_START, motion_packet(1, capture_id=token)),
+                *motion_envelopes(capture_id=token),
+            ],
+            clock,
+        ),
+        SensorHub(dashboard_state(motion_packet(0, capture_id=0))),
+        required_schema_version=2,
+        motion_preparer=preparer,
+        capture_lock=shared_lock,
+        monotonic=clock,
+        sleep=clock.sleep,
+        wait_for=ManualWaitFor(clock),
+    )
+    task = asyncio.create_task(capture.capture_window())
+    await asyncio.sleep(0)
+
+    assert preparer.calls == []
+    shared_lock.release()
+    window = await task
+
+    assert len(window.packets) == REQUIRED_SAMPLES
+    assert preparer.calls == [1.5]
 
 
 @pytest.mark.parametrize("label", ALLOWED_LABELS)

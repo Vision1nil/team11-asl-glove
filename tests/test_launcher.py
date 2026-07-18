@@ -224,6 +224,31 @@ def test_real_application_remains_serial_when_port_is_configured(tmp_path: Path)
     assert app.state.source.is_simulated is False
 
 
+def test_motion_workflow_is_opt_in_and_requires_real_serial(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+    write_env(env_path, source="serial", port="/dev/ttyUSB0")
+    motion_values = {
+        "MOTION_DATA_ROOT": str(tmp_path / "motion" / "recordings"),
+        "MOTION_MODEL_ROOT": str(tmp_path / "motion" / "models"),
+    }
+
+    real_app = build_application(
+        env_path=env_path,
+        demo=False,
+        environ=motion_values,
+    )
+    demo_app = build_application(
+        env_path=env_path,
+        demo=True,
+        environ=motion_values,
+    )
+
+    assert real_app.state.motion_workflow is not None
+    assert real_app.state.motion_workflow._data_root == tmp_path / "motion" / "recordings"
+    assert real_app.state.motion_workflow._model_root == tmp_path / "motion" / "models"
+    assert demo_app.state.motion_workflow is None
+
+
 def test_runtime_dependencies_include_websocket_server() -> None:
     project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
     dependencies = project["project"]["dependencies"]

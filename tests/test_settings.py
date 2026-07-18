@@ -112,6 +112,74 @@ def test_explicit_dataset_root_must_be_absolute() -> None:
         Settings.from_mapping(ROOT_VALUES | {"DATASET_ROOT": "runtime/datasets"})
 
 
+def test_motion_roots_are_optional_but_must_be_configured_together_and_absolute() -> None:
+    disabled = Settings.from_mapping(ROOT_VALUES)
+    assert disabled.motion_data_root is None
+    assert disabled.motion_model_root is None
+
+    configured = Settings.from_mapping(
+        ROOT_VALUES
+        | {
+            "MOTION_DATA_ROOT": "/srv/asl-glove/motion/recordings",
+            "MOTION_MODEL_ROOT": "/srv/asl-glove/motion/models",
+        }
+    )
+    assert configured.motion_data_root == Path("/srv/asl-glove/motion/recordings")
+    assert configured.motion_model_root == Path("/srv/asl-glove/motion/models")
+
+    with pytest.raises(SettingsError, match=r"MOTION_DATA_ROOT.*MOTION_MODEL_ROOT"):
+        Settings.from_mapping(
+            ROOT_VALUES | {"MOTION_DATA_ROOT": "/srv/asl-glove/motion/recordings"}
+        )
+    with pytest.raises(SettingsError, match=r"MOTION_DATA_ROOT.*absolute"):
+        Settings.from_mapping(
+            ROOT_VALUES
+            | {
+                "MOTION_DATA_ROOT": "motion/recordings",
+                "MOTION_MODEL_ROOT": "/srv/asl-glove/motion/models",
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    ("motion_data_root", "motion_model_root"),
+    [
+        (
+            "/home/team11/asl-glove-runtime/recordings",
+            "/home/team11/asl-glove-runtime/motion/models",
+        ),
+        (
+            "/home/team11/asl-glove-runtime/recordings/motion",
+            "/home/team11/asl-glove-runtime/motion/models",
+        ),
+        (
+            "/home/team11/asl-glove-runtime/motion/recordings",
+            "/home/team11/asl-glove-runtime/models",
+        ),
+        (
+            "/home/team11/asl-glove-runtime/motion",
+            "/home/team11/asl-glove-runtime/motion/models",
+        ),
+        (
+            "/home/team11/asl-glove-runtime/motion/../recordings",
+            "/home/team11/asl-glove-runtime/motion/models",
+        ),
+    ],
+)
+def test_motion_roots_must_not_overlap_static_or_each_other(
+    motion_data_root: str,
+    motion_model_root: str,
+) -> None:
+    with pytest.raises(SettingsError, match="must not overlap"):
+        Settings.from_mapping(
+            ROOT_VALUES
+            | {
+                "MOTION_DATA_ROOT": motion_data_root,
+                "MOTION_MODEL_ROOT": motion_model_root,
+            }
+        )
+
+
 def test_env_file_parser_handles_comments_quotes_and_blank_values(tmp_path: Path) -> None:
     env_path = tmp_path / ".env"
     env_path.write_text(

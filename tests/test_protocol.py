@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+import asl_glove.protocol as protocol
 from asl_glove.protocol import (
     ADC_MAX,
     FLEX_CHANNELS,
@@ -16,6 +17,12 @@ from asl_glove.protocol import (
 FIRMWARE_PACKET_LINE = (
     '{"schema_version":1,"boot_id":305419896,"sequence":4382,"timestamp_ms":87640,'
     '"flex":[432,618,502,711,355]}\n'
+)
+V2_PACKET_LINE = (
+    '{"schema_version":2,"message_type":"sample","boot_id":305419896,'
+    '"sequence":4382,"timestamp_ms":87640,"capture_id":41,'
+    '"flex":[432,618,502,711,355],'
+    '"gyro_mdps":[-850,125,3100],"angle_mdeg":[-25,10,84]}\n'
 )
 FIXTURES = Path(__file__).parent / "fixtures"
 V1_PACKET_FIXTURE = FIXTURES / "v1_sensor_packet.jsonl"
@@ -53,6 +60,31 @@ def test_valid_firmware_packet_has_named_five_channel_contract() -> None:
     assert UINT32_MAX == 4_294_967_295
 
 
+def test_valid_v2_packet_parses_additive_motion_fields_within_wire_budget() -> None:
+    packet = parse_sensor_packet(V2_PACKET_LINE)
+
+    assert packet == SensorPacket(
+        schema_version=2,
+        boot_id=305419896,
+        sequence=4382,
+        timestamp_ms=87640,
+        flex=(432, 618, 502, 711, 355),
+        capture_id=41,
+        gyro_mdps=(-850, 125, 3100),
+        angle_mdeg=(-25, 10, 84),
+    )
+    assert protocol.MOTION_SCHEMA_VERSION == 2
+    assert len(V2_PACKET_LINE.encode("utf-8")) < protocol.MAX_WIRE_BYTES
+
+
+def test_v1_packet_defaults_every_motion_field_to_none() -> None:
+    packet = parse_sensor_packet(FIRMWARE_PACKET_LINE)
+
+    assert packet.capture_id is None
+    assert packet.gyro_mdps is None
+    assert packet.angle_mdeg is None
+
+
 def test_packet_is_immutable() -> None:
     packet = parse_sensor_packet(FIRMWARE_PACKET_LINE)
 
@@ -75,9 +107,98 @@ def test_invalid_json_or_non_object_is_actionable(line: str, message: str) -> No
 
 def test_unsupported_schema_version_is_rejected() -> None:
     payload = json.loads(FIRMWARE_PACKET_LINE)
-    payload["schema_version"] = 2
+    payload["schema_version"] = 3
 
-    with pytest.raises(SensorPacketError, match="Unsupported schema_version 2"):
+    with pytest.raises(SensorPacketError, match="Unsupported schema_version 3"):
+        parse_sensor_packet(json.dumps(payload))
+
+
+@pytest.mark.parametrize("field", ["message_type", "capture_id", "gyro_mdps", "angle_mdeg"])
+def test_v2_names_each_missing_required_field(field: str) -> None:
+    payload = json.loads(V2_PACKET_LINE)
+    del payload[field]
+
+    with pytest.raises(SensorPacketError, match=field):
+        parse_sensor_packet(json.dumps(payload))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("gyro_mdps", [-850, 125]),
+        ("gyro_mdps", [-850, 125, 3100, 0]),
+        ("angle_mdeg", [-25, 10]),
+        ("angle_mdeg", [-25, 10, 84, 0]),
+    ],
+)
+def test_v2_motion_vectors_require_exactly_three_axes(field: str, value: object) -> None:
+    payload = json.loads(V2_PACKET_LINE)
+    payload[field] = value
+
+    with pytest.raises(SensorPacketError, match=rf"{field}.*exactly three"):
+        parse_sensor_packet(json.dumps(payload))
+
+
+@pytest.mark.parametrize(
+    ("field", "axis", "value"),
+    [
+        ("gyro_mdps", 0, True),
+        ("gyro_mdps", 1, 1.5),
+        ("gyro_mdps", 2, -500_001),
+        ("gyro_mdps", 2, 500_001),
+        ("angle_mdeg", 0, False),
+        ("angle_mdeg", 1, 2.5),
+        ("angle_mdeg", 2, -2_000_001),
+        ("angle_mdeg", 2, 2_000_001),
+    ],
+)
+def test_v2_motion_axes_are_bounded_signed_integers(
+    field: str,
+    axis: int,
+    value: object,
+) -> None:
+    payload = json.loads(V2_PACKET_LINE)
+    payload[field][axis] = value
+
+    with pytest.raises(SensorPacketError, match=rf"{field}\[{axis}\].*integer"):
+        parse_sensor_packet(json.dumps(payload))
+
+
+@pytest.mark.parametrize("value", [-1, UINT32_MAX + 1, 1.5, True])
+def test_v2_capture_id_is_an_unsigned_32_bit_integer(value: object) -> None:
+    payload = json.loads(V2_PACKET_LINE)
+    payload["capture_id"] = value
+
+    with pytest.raises(SensorPacketError, match="capture_id"):
+        parse_sensor_packet(json.dumps(payload))
+
+
+def test_v2_requires_sample_message_type_and_forbids_acceleration_fields() -> None:
+    wrong_type = json.loads(V2_PACKET_LINE)
+    wrong_type["message_type"] = "device_error"
+    with pytest.raises(SensorPacketError, match="message_type"):
+        parse_sensor_packet(json.dumps(wrong_type))
+
+    with_acceleration = json.loads(V2_PACKET_LINE)
+    with_acceleration["accelerometer_mg"] = [0, 0, 0]
+    with pytest.raises(SensorPacketError, match="accel"):
+        parse_sensor_packet(json.dumps(with_acceleration))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("message_type", "sample"),
+        ("capture_id", 41),
+        ("gyro_mdps", [0, 0, 0]),
+        ("angle_mdeg", [0, 0, 0]),
+    ],
+)
+def test_v1_rejects_schema_v2_fields(field: str, value: object) -> None:
+    payload = json.loads(FIRMWARE_PACKET_LINE)
+    payload[field] = value
+
+    with pytest.raises(SensorPacketError, match=field):
         parse_sensor_packet(json.dumps(payload))
 
 

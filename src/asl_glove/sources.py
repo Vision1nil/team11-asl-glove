@@ -2,19 +2,32 @@
 
 from __future__ import annotations
 
+import math
+import secrets
 import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from threading import Condition, Lock
 from typing import Protocol
 
 import serial
 
-from asl_glove.protocol import UINT32_MAX, SensorPacket, SensorPacketError, parse_sensor_packet
+from asl_glove.protocol import (
+    MOTION_SCHEMA_VERSION,
+    UINT32_MAX,
+    SensorPacket,
+    SensorPacketError,
+    parse_sensor_packet,
+)
 from asl_glove.settings import Settings
 
 UINT32_MODULUS = UINT32_MAX + 1
 FORWARD_DELTA_LIMIT = UINT32_MODULUS // 2
+
+
+def _random_motion_capture_token() -> int:
+    return secrets.randbelow(UINT32_MAX) + 1
 
 
 class SensorSourceError(RuntimeError):
@@ -24,7 +37,26 @@ class SensorSourceError(RuntimeError):
 class SerialConnection(Protocol):
     def readline(self) -> bytes: ...
 
+    def write(self, data: bytes) -> int: ...
+
+    def flush(self) -> None: ...
+
     def close(self) -> None: ...
+
+
+class MotionCapturePreparer(Protocol):
+    def prepare_motion_capture(self, timeout_s: float = 1.5) -> int: ...
+
+
+@dataclass(slots=True)
+class _PendingMotionCapture:
+    token: int
+    boot_id: int
+    command: bytes
+    write_started: bool = False
+    written: bool = False
+    acknowledged: bool = False
+    error: SensorSourceError | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +164,7 @@ class SerialSensorSource:
         retry_max_s: float = 5.0,
         serial_factory: Callable[..., SerialConnection] = serial.Serial,
         clock: Callable[[], float] = time.monotonic,
+        capture_token_factory: Callable[[], int] | None = None,
     ) -> None:
         if not port.strip():
             raise SensorSourceError("SERIAL_PORT must not be blank in serial mode")
@@ -142,6 +175,7 @@ class SerialSensorSource:
         self.timeout_s = timeout_s
         self.serial_factory = serial_factory
         self.clock = clock
+        self._capture_token_factory = capture_token_factory or _random_motion_capture_token
         self.tracker = SensorStreamTracker(stale_after_s=stale_after_s)
         self.retry_initial_s = retry_initial_s
         self.retry_max_s = retry_max_s
@@ -151,30 +185,43 @@ class SerialSensorSource:
         self._closed = False
         self._last_error: str | None = None
         self._reconnect_attempts = 0
+        self._condition = Condition()
+        self._reader_lock = Lock()
+        self._pending_motion_capture: _PendingMotionCapture | None = None
+        self._last_motion_token = 0
 
     @property
     def connected(self) -> bool:
-        return self._serial is not None
+        with self._condition:
+            return self._serial is not None
 
     def _disconnect_and_schedule(self, error: Exception) -> None:
-        if self._serial is not None:
+        with self._condition:
+            connection = self._serial
+            self._serial = None
+            self._last_error = str(error)
+            self._next_retry_at = self.clock() + self._retry_delay_s
+            self._retry_delay_s = min(self._retry_delay_s * 2, self.retry_max_s)
+            pending = self._pending_motion_capture
+            if pending is not None and pending.error is None:
+                pending.error = SensorSourceError(
+                    f"Serial connection failed during motion preparation: {error}"
+                )
+            self._condition.notify_all()
+        if connection is not None:
             with suppress(OSError, serial.SerialException):
-                self._serial.close()
-        self._serial = None
-        self._last_error = str(error)
-        self._next_retry_at = self.clock() + self._retry_delay_s
-        self._retry_delay_s = min(self._retry_delay_s * 2, self.retry_max_s)
+                connection.close()
 
     def _connect_if_due(self) -> bool:
-        if self._serial is not None:
-            return True
-        now = self.clock()
-        if now < self._next_retry_at:
-            return False
-
-        self._reconnect_attempts += 1
+        with self._condition:
+            if self._serial is not None:
+                return True
+            now = self.clock()
+            if now < self._next_retry_at:
+                return False
+            self._reconnect_attempts += 1
         try:
-            self._serial = self.serial_factory(
+            connection = self.serial_factory(
                 port=self.port,
                 baudrate=self.baud,
                 timeout=self.timeout_s,
@@ -183,43 +230,178 @@ class SerialSensorSource:
             self._disconnect_and_schedule(exc)
             return False
 
-        self._last_error = None
-        self._retry_delay_s = self.retry_initial_s
-        return True
+        with self._condition:
+            if self._closed:
+                with suppress(OSError, serial.SerialException):
+                    connection.close()
+                return False
+            self._serial = connection
+            self._last_error = None
+            self._retry_delay_s = self.retry_initial_s
+            self._condition.notify_all()
+            return True
 
     def read_packet(self) -> SensorPacket | None:
-        if self._closed:
-            raise SensorSourceError("Sensor source is closed")
-        if not self._connect_if_due():
-            return None
+        with self._reader_lock:
+            with self._condition:
+                if self._closed:
+                    raise SensorSourceError("Sensor source is closed")
+            if not self._connect_if_due():
+                return None
+            if self._write_pending_motion_command():
+                return None
 
-        assert self._serial is not None
+            with self._condition:
+                connection = self._serial
+            assert connection is not None
+            try:
+                line = connection.readline()
+            except (OSError, serial.SerialException) as exc:
+                self._disconnect_and_schedule(exc)
+                return None
+            if not line:
+                return None
+
+            with self._condition:
+                packet = self.tracker.ingest(line, received_at=self.clock())
+                if packet is not None:
+                    pending = self._pending_motion_capture
+                    if pending is not None and pending.written and pending.error is None:
+                        if packet.boot_id != pending.boot_id:
+                            pending.error = SensorSourceError(
+                                "The ESP32 restarted during motion preparation"
+                            )
+                        elif (
+                            packet.schema_version == MOTION_SCHEMA_VERSION
+                            and packet.capture_id == pending.token
+                        ):
+                            pending.acknowledged = True
+                    self._condition.notify_all()
+                return packet
+
+    def _write_pending_motion_command(self) -> bool:
+        with self._condition:
+            pending = self._pending_motion_capture
+            connection = self._serial
+            if pending is None or pending.write_started:
+                return False
+            if connection is None:
+                pending.error = SensorSourceError(
+                    "Motion capture requires an open serial connection"
+                )
+                self._condition.notify_all()
+                return False
+            pending.write_started = True
+
         try:
-            line = self._serial.readline()
-        except (OSError, serial.SerialException) as exc:
+            written = connection.write(pending.command)
+            if written != len(pending.command):
+                raise SensorSourceError(
+                    f"Motion capture command was only partially written "
+                    f"({written} of {len(pending.command)} bytes)"
+                )
+            connection.flush()
+        except (OSError, serial.SerialException, SensorSourceError) as exc:
             self._disconnect_and_schedule(exc)
-            return None
-        if not line:
-            return None
-        return self.tracker.ingest(line, received_at=self.clock())
+            return True
+
+        with self._condition:
+            if self._pending_motion_capture is pending and pending.error is None:
+                pending.written = True
+            self._condition.notify_all()
+        return True
+
+    def prepare_motion_capture(self, timeout_s: float = 1.5) -> int:
+        """Queue a capture command and wait for its same-boot v2 acknowledgment."""
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+            raise SensorSourceError("Motion preparation timeout must be positive")
+        timeout = float(timeout_s)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise SensorSourceError("Motion preparation timeout must be positive")
+        deadline = time.monotonic() + timeout
+
+        with self._condition:
+            if self._closed:
+                raise SensorSourceError("Sensor source is closed")
+            if self._serial is None:
+                raise SensorSourceError(
+                    "Motion capture requires an open serial connection; connect first"
+                )
+            baseline = self.tracker.last_packet
+            if baseline is None or baseline.schema_version != MOTION_SCHEMA_VERSION:
+                raise SensorSourceError("Motion capture requires a current schema-v2 serial packet")
+            if self._pending_motion_capture is not None:
+                raise SensorSourceError("A motion capture preparation is already active")
+
+            token = self._next_motion_capture_token(
+                excluded_token=baseline.capture_id,
+            )
+            self._last_motion_token = token
+            pending = _PendingMotionCapture(
+                token=token,
+                boot_id=baseline.boot_id,
+                command=f"CAPTURE_START {token}\n".encode("ascii"),
+            )
+            self._pending_motion_capture = pending
+            self._condition.notify_all()
+
+            while True:
+                if pending.acknowledged:
+                    if self._pending_motion_capture is pending:
+                        self._pending_motion_capture = None
+                    return token
+                if pending.error is not None:
+                    if self._pending_motion_capture is pending:
+                        self._pending_motion_capture = None
+                    raise pending.error
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if self._pending_motion_capture is pending:
+                        self._pending_motion_capture = None
+                    raise SensorSourceError("Motion capture acknowledgement timed out")
+                self._condition.wait(timeout=remaining)
+
+    def _next_motion_capture_token(
+        self,
+        *,
+        excluded_token: int | None,
+    ) -> int:
+        for _ in range(8):
+            token = self._capture_token_factory()
+            if (
+                isinstance(token, bool)
+                or not isinstance(token, int)
+                or not 1 <= token <= UINT32_MAX
+            ):
+                raise SensorSourceError("Motion capture token generator returned an invalid uint32")
+            if token not in (self._last_motion_token, excluded_token):
+                return token
+        raise SensorSourceError("Motion capture token generator did not return a fresh token")
 
     def snapshot(self) -> SourceSnapshot:
-        return SourceSnapshot(
-            source_name=self.source_name,
-            is_simulated=self.is_simulated,
-            connected=self.connected,
-            last_error=self._last_error,
-            reconnect_attempts=self._reconnect_attempts,
-            stream=self.tracker.snapshot(now=self.clock()),
-        )
+        with self._condition:
+            return SourceSnapshot(
+                source_name=self.source_name,
+                is_simulated=self.is_simulated,
+                connected=self._serial is not None,
+                last_error=self._last_error,
+                reconnect_attempts=self._reconnect_attempts,
+                stream=self.tracker.snapshot(now=self.clock()),
+            )
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if self._serial is not None:
-            self._serial.close()
+        with self._condition:
+            if self._closed:
+                return
+            self._closed = True
+            connection = self._serial
             self._serial = None
+            pending = self._pending_motion_capture
+            if pending is not None and pending.error is None:
+                pending.error = SensorSourceError("Sensor source closed during motion preparation")
+            self._condition.notify_all()
+        if connection is not None:
+            connection.close()
 
 
 class DemoSensorSource:

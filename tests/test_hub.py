@@ -172,6 +172,51 @@ def test_source_snapshot_becomes_json_safe_dashboard_state() -> None:
     assert state["transport"]["missing_packets"] == 0
 
 
+def test_v2_source_snapshot_preserves_motion_fields_as_json_arrays() -> None:
+    packet = SensorPacket(
+        schema_version=2,
+        boot_id=88,
+        sequence=4,
+        timestamp_ms=80,
+        flex=(100, 200, 300, 400, 500),
+        capture_id=41,
+        gyro_mdps=(-850, 125, 3100),
+        angle_mdeg=(-25, 10, 84),
+    )
+    snapshot = SourceSnapshot(
+        source_name="serial",
+        is_simulated=False,
+        connected=True,
+        last_error=None,
+        reconnect_attempts=1,
+        stream=StreamSnapshot(
+            valid_packets=1,
+            malformed_packets=0,
+            missing_packets=0,
+            duplicate_packets=0,
+            out_of_order_packets=0,
+            restarts=0,
+            last_packet=packet,
+            last_received_at=12.3,
+            stale=False,
+        ),
+    )
+
+    state = source_dashboard_state(snapshot)
+
+    assert state["schema_version"] == 1
+    assert state["packet"] == {
+        "schema_version": 2,
+        "boot_id": 88,
+        "sequence": 4,
+        "timestamp_ms": 80,
+        "capture_id": 41,
+        "flex": [100, 200, 300, 400, 500],
+        "gyro_mdps": [-850, 125, 3100],
+        "angle_mdeg": [-25, 10, 84],
+    }
+
+
 @pytest.mark.anyio
 async def test_hub_waits_for_and_returns_next_version() -> None:
     hub = SensorHub()
@@ -370,6 +415,33 @@ async def test_patch_sections_requires_mapping_values_and_is_atomic_on_error() -
         await hub.patch_sections(model=None)  # type: ignore[arg-type]
 
     assert await hub.snapshot() == before
+
+
+@pytest.mark.anyio
+async def test_motion_patch_preserves_the_complete_nested_state_contract() -> None:
+    hub = SensorHub()
+
+    await hub.patch_sections(
+        motion={
+            "workflow": {
+                "status": "running",
+                "phase": "countdown",
+            }
+        }
+    )
+
+    _, state = await hub.snapshot()
+    assert state["motion"]["workflow"] == {
+        "status": "running",
+        "operation": None,
+        "operation_id": None,
+        "phase": "countdown",
+        "sample_count": 0,
+        "required_count": 30,
+        "remaining_ms": 0,
+        "message": "Wrist motion is not configured",
+        "error_code": None,
+    }
 
 
 @pytest.mark.anyio

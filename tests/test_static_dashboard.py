@@ -192,6 +192,48 @@ def test_training_and_prediction_pages_are_offline_accessible_and_responsive() -
     assert "prefers-reduced-motion" in css
 
 
+def test_wrist_motion_page_is_offline_and_uses_server_owned_capture_timing() -> None:
+    html = read_asset("motion.html")
+    javascript = read_asset("motion.js")
+
+    for element_id in (
+        "motion-connection-status",
+        "motion-source-mode",
+        "motion-session-button",
+        "motion-session-id",
+        "motion-label",
+        "motion-record-button",
+        "motion-train-button",
+        "motion-predict-button",
+        "motion-phase",
+        "motion-countdown",
+        "motion-progress",
+        "motion-sample-count",
+        "motion-result",
+        "motion-confidence",
+        "motion-error",
+    ):
+        assert f'id="{element_id}"' in html
+    for label in ("MILK", "NEUTRAL", "OTHER"):
+        assert f'<option value="{label}">' in html
+    for endpoint in (
+        "/api/motion/sessions",
+        "/api/motion/captures/training",
+        "/api/motion/model/train",
+        "/api/motion/captures/prediction",
+    ):
+        assert endpoint in javascript
+    combined = html + javascript
+    assert re.search(r"https?://", combined, flags=re.IGNORECASE) is None
+    assert "setInterval" not in javascript
+    assert "setTimeout" not in javascript
+    assert "500 ms" not in javascript
+    assert "3 second" not in javascript.lower()
+    assert "window.GloveDashboard" in javascript
+    assert "packet.schema_version === 2" in javascript
+    assert "if (motion.session_id)" not in javascript
+
+
 def test_caption_dashboard_has_one_explicit_accessible_control_and_live_regions() -> None:
     html = read_asset("captions.html")
 

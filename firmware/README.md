@@ -6,7 +6,11 @@ This sketch is the hardware edge of the Friday path:
 five flex sensors -> ESP32 -> USB serial -> R4
 ```
 
-It only samples raw flex-sensor ADC values and emits the version-1 newline JSON contract. Calibration, recording, classification, confirmation, APIs, and the dashboard stay on the R4.
+The checked default only samples raw flex-sensor ADC values and emits the
+version-1 newline JSON contract. An explicitly enabled MPU-6050 build adds
+bias-corrected wrist angular velocity and capture-relative angles in the
+version-2 contract. Calibration, recording, classification, confirmation,
+APIs, and the dashboard stay on the R4.
 
 ## Verified board and remaining pin checkpoint
 
@@ -55,8 +59,8 @@ Feather FQBN, and the complete dependency set resolved for Adafruit MPU6050
 ## Build profiles and live USB ports
 
 `flex_v1` is the default profile and preserves the current five-flex-sensor
-schema-v1 firmware. `flex_imu_v2` pins the libraries needed by the later
-opt-in combined firmware. Selecting the profile alone never enables the IMU:
+schema-v1 firmware. `flex_imu_v2` pins the libraries used by the opt-in
+combined firmware. Selecting the profile alone never enables the IMU:
 the ignored local `config.h` must explicitly set `ENABLE_MPU6050` to `1` after
 the standalone hardware probe succeeds. The checked example keeps it `0`.
 
@@ -80,6 +84,38 @@ arduino-cli compile --upload \
 
 The stable application serial path remains recorded in `.env`; the upload
 device is only for the short flashing operation.
+
+## Opt-in wrist-motion capture
+
+With `ENABLE_MPU6050=1`, the R4 starts a capture by writing one exact ASCII
+command on the already-open USB serial connection:
+
+```text
+CAPTURE_START 41
+```
+
+The newline-terminated token must be a nonzero unsigned 32-bit integer. The
+firmware uses a fixed command buffer and does not pause its 50 Hz schedule
+while reading commands. A new token collects exactly 25 successful gyro
+samples, so the wearer must keep the wrist neutral for that 500 ms interval.
+The firmware averages those samples independently on all three axes, zeroes
+the three relative angles, and only then publishes the requested token.
+
+Repeating the pending, active, or most recently completed token does not
+restart calibration. A different token begins a new 25-sample calibration.
+Capture commands never reset `boot_id`, `sequence`, or the sample scheduler,
+and there is no timer-driven automatic angle reset.
+
+An enabled sample has this field order:
+
+```json
+{"schema_version":2,"message_type":"sample","boot_id":305419896,"sequence":4382,"timestamp_ms":87640,"capture_id":41,"flex":[432,618,502,711,355],"gyro_mdps":[-850,125,3100],"angle_mdeg":[-25,10,84]}
+```
+
+`gyro_mdps` is the three-axis bias-corrected angular velocity in
+millidegrees/second. `angle_mdeg` is the three-axis relative angle produced by
+trapezoidal integration. The production v2 stream contains no acceleration
+or inferred position values.
 
 ## Standalone MPU-6050 probe
 
@@ -149,5 +185,7 @@ arduino-cli upload --fqbn "$FQBN" --port "$ESP32_UPLOAD_PORT" firmware/pin_probe
 - Unsigned 32-bit `sequence` and `timestamp_ms` values that wrap naturally.
 - The default `flex_v1` build has no IMU, Wi-Fi server, inference, demo
   packets, or non-JSON status text on the data stream.
+- The opt-in v2 build keeps the same five flex channels and adds only
+  `capture_id`, `gyro_mdps`, and `angle_mdeg`.
 
 The parser and representative line live in `tests/test_protocol.py`; the static firmware guards live in `tests/test_firmware_contract.py`.

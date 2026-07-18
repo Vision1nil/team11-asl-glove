@@ -1,4 +1,7 @@
+import re
 from pathlib import Path
+
+from asl_glove.protocol import ANGLE_MDEG_LIMIT, GYRO_MDPS_LIMIT
 
 FIRMWARE_ROOT = Path(__file__).parents[1] / "firmware"
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -20,6 +23,14 @@ def read(path: Path) -> str:
 def assert_in_order(text: str, tokens: tuple[str, ...]) -> None:
     positions = [text.index(token) for token in tokens]
     assert positions == sorted(positions)
+
+
+def serial_printf_containing(text: str, marker: str) -> str:
+    marker_position = text.index(marker)
+    start = text.rfind("Serial.printf(", 0, marker_position)
+    assert start >= 0
+    end = text.index(");", marker_position) + 2
+    return text[start:end]
 
 
 def test_firmware_keeps_all_board_specific_pins_unconfigured() -> None:
@@ -93,7 +104,8 @@ def test_firmware_readme_documents_profile_builds_and_live_port_checks() -> None
 
 def test_firmware_emits_the_version_one_wire_contract() -> None:
     sketch = read(SKETCH)
-    emitter = sketch[sketch.index("Serial.printf(") : sketch.index("sequence += 1;")]
+    v1_marker = '"{\\"schema_version\\":1'
+    emitter = serial_printf_containing(sketch, v1_marker)
 
     assert "Serial.begin(115200)" in sketch
     assert "analogReadResolution(12)" in sketch
@@ -105,7 +117,8 @@ def test_firmware_emits_the_version_one_wire_contract() -> None:
     assert "timestamp_ms" in sketch
     assert '"flex"' in sketch
     assert "Serial.printf" in sketch
-    assert sketch.count("Serial.printf") == 1
+    assert sketch.count(v1_marker) == 1
+    assert emitter.count("Serial.printf") == 1
     assert "Serial.println" not in sketch
     assert_in_order(
         emitter,
@@ -128,7 +141,7 @@ def test_firmware_emits_the_version_one_wire_contract() -> None:
 
 def test_firmware_v1_field_order_matches_the_golden_wire_fixture() -> None:
     sketch = read(SKETCH)
-    emitter = sketch[sketch.index("Serial.printf(") : sketch.index("sequence += 1;")]
+    emitter = serial_printf_containing(sketch, '"{\\"schema_version\\":1')
     fixture = (FIXTURES / "v1_sensor_packet.jsonl").read_bytes()
     expected_format = (
         '      "{\\"schema_version\\":1,\\"boot_id\\":%" PRIu32\n'
@@ -146,12 +159,171 @@ def test_firmware_v1_field_order_matches_the_golden_wire_fixture() -> None:
     assert "Serial.println" not in emitter
 
 
+def test_flex_reader_opt_in_mpu_path_uses_checked_sensor_reads() -> None:
+    sketch = read(SKETCH)
+
+    assert "#if ENABLE_MPU6050" in sketch
+    include_guard_start = sketch.index("#if ENABLE_MPU6050")
+    include_guard_end = sketch.index("#endif", include_guard_start)
+    guarded_includes = sketch[include_guard_start:include_guard_end]
+    for include in (
+        "#include <Adafruit_MPU6050.h>",
+        "#include <Adafruit_Sensor.h>",
+        "#include <Wire.h>",
+    ):
+        assert include in guarded_includes
+
+    for contract in (
+        "WHO_AM_I_REGISTER = 0x75",
+        "EXPECTED_WHO_AM_I = 0x68",
+        "SENSOR_FRAME_REGISTER = 0x3B",
+        "SENSOR_FRAME_BYTES = 14",
+        "Wire.setClock(100000)",
+        "MPU6050_RANGE_500_DEG",
+        "MPU6050_BAND_21_HZ",
+        "requestFrom(address, SENSOR_FRAME_BYTES)",
+        "received != SENSOR_FRAME_BYTES",
+        "Wire.available() < 1",
+        "decode_signed_axis(frame, 8)",
+        "decode_signed_axis(frame, 10)",
+        "decode_signed_axis(frame, 12)",
+    ):
+        assert contract in sketch
+    assert "imu.begin(MPU6050_I2C_ADDRESS, &Wire)" in sketch
+
+
+def test_flex_reader_uses_fixed_capture_tokens_and_25_sample_bias() -> None:
+    sketch = read(SKETCH)
+    compact = re.sub(r"\s+", " ", sketch)
+
+    assert '"CAPTURE_START "' in sketch
+    assert re.search(
+        r"\bchar\s+\w*command\w*\s*\[\s*(?:[1-9]\d*|[A-Z][A-Z0-9_]*)\s*\]",
+        sketch,
+        re.IGNORECASE,
+    )
+    assert "Serial.available()" in sketch
+    assert "Serial.read()" in sketch
+    assert re.search(r"\bstrtoull?\([^;]+,\s*&\w+,\s*10\s*\)", sketch)
+    assert "UINT32_MAX" in sketch
+    sample_count_match = re.search(
+        r"\b(?P<name>(?:GYRO_)?(?:BIAS|CALIBRATION)[A-Z0-9_]*(?:SAMPLE|COUNT)"
+        r"[A-Z0-9_]*)\s*=\s*25\b",
+        sketch,
+    )
+    assert sample_count_match
+    accumulator_match = re.search(
+        r"\b(?:int64_t|float|double)\s+(?P<name>\w*(?:bias|calibration)"
+        r"\w*(?:sum|accumulator)\w*)\s*\[\s*3\s*\]",
+        sketch,
+        re.IGNORECASE,
+    )
+    assert accumulator_match
+    assert re.search(
+        rf"gyro_bias_dps\s*\[\s*\w+\s*\]\s*=\s*[^;]*"
+        rf"{accumulator_match.group('name')}[^;]*/[^;]*"
+        rf"{sample_count_match.group('name')}[^;]*;",
+        compact,
+    )
+    assert "pending_capture_id" in sketch
+    assert "active_capture_id" in sketch
+    assert "last_completed_capture_id" in sketch
+    assert re.search(r"(?:capture_token|token)\s*==\s*active_capture_id", compact)
+    assert re.search(r"(?:capture_token|token)\s*==\s*last_completed_capture_id", compact)
+    assert_in_order(
+        compact,
+        (
+            "gyro_bias_dps[axis] =",
+            "angle_deg[axis] = 0.0f",
+            "previous_corrected_gyro_dps[axis] = 0.0f",
+            "active_capture_id = pending_capture_id",
+        ),
+    )
+
+
+def test_flex_reader_emits_bias_corrected_gyro_and_trapezoidal_angles() -> None:
+    sketch = read(SKETCH)
+    compact = re.sub(r"\s+", " ", sketch)
+
+    assert "GYRO_LSB_PER_DEGREE_PER_SECOND = 65.5f" in sketch
+    assert re.search(
+        r"corrected_gyro_dps\s*\[\s*\w+\s*\]\s*="
+        r"[^;]+-\s*gyro_bias_dps\s*\[\s*\w+\s*\]",
+        compact,
+    )
+    assert re.search(
+        r"angle_deg\s*\[\s*\w+\s*\]\s*\+=\s*0\.5f\s*\*\s*\("
+        r"previous_corrected_gyro_dps\s*\[\s*\w+\s*\]\s*\+\s*"
+        r"corrected_gyro_dps\s*\[\s*\w+\s*\]\s*\)\s*\*\s*"
+        r"SAMPLE_PERIOD_SECONDS",
+        compact,
+    )
+    assert "lroundf(corrected_gyro_dps[axis] * 1000.0f)" in sketch
+    assert "lroundf(angle_deg[axis] * 1000.0f)" in sketch
+
+    v2_emitter = serial_printf_containing(sketch, '"{\\"schema_version\\":2')
+    assert_in_order(
+        v2_emitter,
+        (
+            "schema_version",
+            "message_type",
+            "boot_id",
+            "sequence",
+            "timestamp_ms",
+            "capture_id",
+            "flex",
+            "gyro_mdps",
+            "angle_mdeg",
+        ),
+    )
+    assert "accel" not in sketch.lower()
+    assert "linear" not in sketch.lower()
+
+
+def test_flex_reader_keeps_idle_motion_packets_inside_the_v2_parser_contract() -> None:
+    sketch = read(SKETCH)
+    compact = re.sub(r"\s+", " ", sketch)
+
+    assert f"GYRO_MDPS_WIRE_LIMIT = {GYRO_MDPS_LIMIT}" in sketch
+    assert f"ANGLE_MDEG_WIRE_LIMIT = {ANGLE_MDEG_LIMIT}" in sketch
+    assert re.search(
+        r"if\s*\(\s*active_capture_id\s*!=\s*0\s*&&\s*"
+        r"!bias_calibration_active\s*&&\s*!capture_started\s*\)",
+        compact,
+    )
+    assert re.search(
+        r"corrected_gyro_dps\s*\[\s*axis\s*\]\s*=\s*"
+        r"clamp_symmetric\s*\([^;]+GYRO_DPS_WIRE_LIMIT\s*\)",
+        compact,
+    )
+    assert re.search(
+        r"angle_deg\s*\[\s*axis\s*\]\s*=\s*"
+        r"clamp_symmetric\s*\([^;]+ANGLE_DEG_WIRE_LIMIT\s*\)",
+        compact,
+    )
+
+
 def test_firmware_is_non_blocking_and_has_fixed_channel_order() -> None:
     sketch = read(SKETCH)
 
-    assert "delay(" not in sketch
+    for forbidden in (
+        "delay(",
+        "String",
+        "readStringUntil(",
+        "readBytesUntil(",
+        "parseInt(",
+        "WiFi",
+        "Bluetooth",
+        "AUTO_RESET",
+        "RESET_PERIOD",
+    ):
+        assert forbidden not in sketch
+    assert not re.search(
+        r"(?i)(?:reset|zero)[^;\n]{0,80}\b(?:100|3000)(?:U|UL|L)?\b"
+        r"|\b(?:100|3000)(?:U|UL|L)?\b[^;\n]{0,80}(?:reset|zero)",
+        sketch,
+    )
     assert "yield();" in sketch
-    assert "String" not in sketch
     assert (
         "FLEX_PIN_THUMB, FLEX_PIN_INDEX, FLEX_PIN_MIDDLE, FLEX_PIN_RING, FLEX_PIN_PINKY" in sketch
     )

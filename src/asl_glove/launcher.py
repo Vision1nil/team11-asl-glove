@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import math
 import os
 from collections.abc import Callable, Mapping, Sequence
@@ -29,12 +30,17 @@ from asl_glove.captions import (
     CaptionDisplayOutput,
     CaptionSession,
 )
+from asl_glove.capture import CaptureController
 from asl_glove.hub import SensorHub
 from asl_glove.lcd import CaptionDisplayWorker, DisplaySink, create_display_sink
+from asl_glove.motion_workflows import MotionWorkflowCoordinator
 from asl_glove.openai_transcription import OpenAITranscriptionSession
+from asl_glove.packet_feed import PacketFeed
+from asl_glove.protocol import MOTION_SCHEMA_VERSION
 from asl_glove.settings import Settings, load_env_file
-from asl_glove.sources import create_sensor_source
+from asl_glove.sources import SerialSensorSource, create_sensor_source
 from asl_glove.web import create_app
+from asl_glove.workflows import WorkflowCoordinator
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,9 +232,45 @@ def build_application(
         factories=caption_factories,
         cleanup_budgets=caption_cleanup_budgets,
     )
+    packet_feed: PacketFeed | None = None
+    workflow: WorkflowCoordinator | None = None
+    motion_workflow: MotionWorkflowCoordinator | None = None
+    if (
+        isinstance(source, SerialSensorSource)
+        and settings.motion_data_root is not None
+        and settings.motion_model_root is not None
+    ):
+        packet_feed = PacketFeed()
+        capture_lock = asyncio.Lock()
+        workflow = WorkflowCoordinator(
+            hub=hub,
+            capture=CaptureController(
+                packet_feed,
+                hub,
+                capture_lock=capture_lock,
+            ),
+            data_root=settings.data_root,
+            model_root=settings.model_root,
+            dataset_root=settings.dataset_root,
+        )
+        motion_workflow = MotionWorkflowCoordinator(
+            hub=hub,
+            capture=CaptureController(
+                packet_feed,
+                hub,
+                required_schema_version=MOTION_SCHEMA_VERSION,
+                motion_preparer=source,
+                capture_lock=capture_lock,
+            ),
+            data_root=settings.motion_data_root,
+            model_root=settings.motion_model_root,
+        )
     app = create_app(
         hub=hub,
         source=source,
+        packet_feed=packet_feed,
+        workflow=workflow,
+        motion_workflow=motion_workflow,
         caption_controller=caption_controller,
         data_root=settings.data_root,
         model_root=settings.model_root,

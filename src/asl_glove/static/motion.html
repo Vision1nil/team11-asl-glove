@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light" />
+    <title>Team 11 / Wrist Motion Desk</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script src="/static/workflow.js" defer></script>
+    <script src="/static/motion.js" defer></script>
+  </head>
+  <body class="workflow-page motion-page">
+    <a class="skip-link" href="#main-content">Skip to wrist-motion controls</a>
+    <header class="masthead workflow-masthead">
+      <div class="identity-block">
+        <p class="eyebrow">TEAM 11 · SCHEMA V2</p>
+        <h1>Wrist motion</h1>
+      </div>
+      <nav class="workflow-nav" aria-label="Primary">
+        <a href="/">Signal</a>
+        <a href="/train">Train</a>
+        <a href="/predict">Predict</a>
+        <a href="/motion" aria-current="page">Motion</a>
+        <a href="/captions">Captions</a>
+      </nav>
+      <div class="connection-block workflow-connection" aria-live="polite">
+        <span class="status-marker" id="motion-connection-marker" data-state="offline"></span>
+        <div>
+          <strong id="motion-connection-status">Sensor not connected</strong>
+          <span id="motion-source-mode">SERIAL / REAL</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="workflow-shell motion-shell" id="main-content">
+      <section class="operator-deck" aria-labelledby="motion-workbench-title">
+        <div class="runline">
+          <div>
+            <p class="section-index">WRIST-MOTION WORKBENCH</p>
+            <h2 id="motion-workbench-title">Button-driven capture</h2>
+          </div>
+          <p class="quiet-status" id="motion-availability">Checking real serial configuration</p>
+        </div>
+
+        <section class="session-strip" aria-labelledby="motion-session-title">
+          <div>
+            <p class="field-kicker" id="motion-session-title">Current motion session</p>
+            <strong id="motion-session-id">No session</strong>
+          </div>
+          <button class="button-secondary fit-button" type="button" id="motion-session-button">
+            Create session
+          </button>
+        </section>
+
+        <section class="capture-bench" aria-labelledby="motion-capture-title">
+          <header class="capture-heading">
+            <div>
+              <p class="section-index">01 / RECORD</p>
+              <h2 id="motion-capture-title">Capture one reset-bound window</h2>
+            </div>
+            <div class="phase-readout" aria-live="polite" aria-atomic="true">
+              <span id="motion-phase">Ready</span>
+              <strong id="motion-countdown">—</strong>
+            </div>
+          </header>
+
+          <div class="capture-controls">
+            <div class="label-field">
+              <label for="motion-label">Motion label</label>
+              <select id="motion-label" name="label">
+                <option value="MILK">MILK</option>
+                <option value="NEUTRAL">NEUTRAL</option>
+                <option value="OTHER">OTHER</option>
+              </select>
+            </div>
+            <button class="button-primary record-button" type="button" id="motion-record-button" disabled>
+              Record motion
+            </button>
+          </div>
+
+          <div class="capture-meter">
+            <div class="meter-labels">
+              <span>Capture progress</span>
+              <span id="motion-sample-count">0 / 30 samples</span>
+            </div>
+            <progress id="motion-progress" max="30" value="0">0 of 30 samples</progress>
+          </div>
+        </section>
+
+        <section class="model-bench motion-actions" aria-labelledby="motion-model-title">
+          <div>
+            <p class="section-index">02 / TRAIN + TEST</p>
+            <h2 id="motion-model-title">330-feature Random Forest</h2>
+            <p class="supporting-copy">
+              Training uses thirty timesteps of five flex, three gyro, and three relative-angle values.
+            </p>
+          </div>
+          <div class="motion-button-stack">
+            <button class="button-primary fit-button" type="button" id="motion-train-button" disabled>
+              Train motion model
+            </button>
+            <button class="button-secondary fit-button" type="button" id="motion-predict-button" disabled>
+              Start prediction
+            </button>
+          </div>
+        </section>
+
+        <p id="motion-error" class="error-copy" role="alert" aria-live="assertive" hidden></p>
+      </section>
+
+      <aside class="workflow-rail" aria-label="Wrist-motion status">
+        <section class="rail-panel prediction-panel">
+          <p class="section-index">LATEST RESULT</p>
+          <div class="confirmed-output" id="motion-result" aria-live="polite">—</div>
+          <dl class="stacked-metrics">
+            <div><dt>Confidence</dt><dd id="motion-confidence">—</dd></div>
+            <div><dt>Model</dt><dd id="motion-model-status">Not trained</dd></div>
+          </dl>
+        </section>
+
+        <section class="rail-panel">
+          <p class="section-index">RECORDINGS</p>
+          <dl class="stacked-metrics">
+            <div><dt>MILK</dt><dd id="motion-count-milk">0</dd></div>
+            <div><dt>NEUTRAL</dt><dd id="motion-count-neutral">0</dd></div>
+            <div><dt>OTHER</dt><dd id="motion-count-other">0</dd></div>
+          </dl>
+        </section>
+
+        <section class="rail-panel">
+          <p class="section-index">RESET CONTRACT</p>
+          <p class="panel-state">Every button press begins with a neutral gyro reset.</p>
+          <p class="panel-detail">Timing and all thirty samples are owned by the R4 service.</p>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="page-footer">
+      <span>R4 LOCAL INSTRUMENT</span>
+      <span id="motion-link-status">Connecting to the dashboard service</span>
+    </footer>
+  </body>
+</html>
