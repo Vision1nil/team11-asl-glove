@@ -205,6 +205,9 @@ def test_training_page_exposes_real_dataset_and_saved_model_management() -> None
         "model-selector",
         "use-model-button",
         "delete-model-button",
+        "model-name-input",
+        "rename-model-input",
+        "rename-model-button",
         "management-message",
     ):
         assert f'id="{element_id}"' in html
@@ -220,6 +223,8 @@ def test_training_page_exposes_real_dataset_and_saved_model_management() -> None
     assert "window.confirm" not in javascript
     assert "confirmation_display_name" in javascript
     assert "confirmation_model_id" in javascript
+    assert "requestJson(`/api/models/${encodeURIComponent(model.model_id)}/name`" in javascript
+    assert "display_name" in javascript
 
 
 def test_prediction_page_can_explicitly_switch_saved_models() -> None:
@@ -237,3 +242,4 @@ def test_prediction_page_can_explicitly_switch_saved_models() -> None:
     assert 'requestJson("/api/models"' in javascript
     assert 'requestJson("/api/models/active"' in javascript
     assert "model_id" in javascript
+    assert "display_name" in javascript

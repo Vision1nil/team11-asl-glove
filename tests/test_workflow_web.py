@@ -247,6 +247,58 @@ def test_missing_saved_model_activation_is_404(tmp_path: Path) -> None:
     assert missing.status_code == 404
 
 
+def test_saved_model_can_be_named_without_rewriting_artifact_bytes(
+    tmp_path: Path,
+) -> None:
+    runtime = build_legacy_runtime(tmp_path / "legacy-model-name")
+    dataset_root = runtime.root / "datasets"
+    migrate_legacy_runtime(
+        data_root=runtime.recording_root,
+        dataset_root=dataset_root,
+        model_root=runtime.model_root,
+        apply=True,
+    )
+    hub = SensorHub()
+    coordinator = WorkflowCoordinator(
+        hub=hub,
+        capture=FakeCapture(),
+        data_root=runtime.recording_root,
+        model_root=runtime.model_root,
+        dataset_root=dataset_root,
+    )
+    app = create_app(hub=hub, workflow=coordinator)
+    model_id = next(path.name for path in runtime.model_root.iterdir() if path.is_dir())
+    manifest_path = runtime.model_root / model_id / "manifest.json"
+    model_path = runtime.model_root / model_id / "model.joblib"
+    manifest_before = manifest_path.read_bytes()
+    model_before = model_path.read_bytes()
+
+    with TestClient(app) as client:
+        legacy = client.get("/api/models")
+        renamed = client.put(
+            f"/api/models/{model_id}/name",
+            json={"display_name": "Friday baseline"},
+        )
+        after = client.get("/api/models")
+        blank = client.put(
+            f"/api/models/{model_id}/name",
+            json={"display_name": "   "},
+        )
+
+    legacy_entry = next(item for item in legacy.json()["models"] if item["model_id"] == model_id)
+    renamed_entry = next(item for item in after.json()["models"] if item["model_id"] == model_id)
+    assert legacy_entry["display_name"] == model_id
+    assert renamed.status_code == 200
+    assert renamed.json() == {
+        "model_id": model_id,
+        "display_name": "Friday baseline",
+    }
+    assert renamed_entry["display_name"] == "Friday baseline"
+    assert blank.status_code == 422
+    assert manifest_path.read_bytes() == manifest_before
+    assert model_path.read_bytes() == model_before
+
+
 def test_delete_active_model_requires_exact_confirmation_and_clears_pointer(
     tmp_path: Path,
 ) -> None:

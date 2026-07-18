@@ -95,6 +95,21 @@
               </div>
               <label for="model-selector" id="model-manager-title">Saved models</label>
               <select id="model-selector"></select>
+              <label for="rename-model-input">Model name</label>
+              <input
+                id="rename-model-input"
+                type="text"
+                maxlength="80"
+                autocomplete="off"
+                placeholder="Name this saved model"
+              />
+              <button
+                class="button-secondary rename-model-button"
+                type="button"
+                id="rename-model-button"
+              >
+                Save name
+              </button>
               <div class="management-actions">
                 <button class="button-secondary" type="button" id="use-model-button">
                   Use model
@@ -136,7 +151,7 @@
         </section>
 
         <section class="session-strip" aria-labelledby="session-title">
-          <div>
+          <div class="model-training-controls">
             <p class="field-kicker" id="session-title">Current session</p>
             <strong id="session-id">No session</strong>
           </div>
@@ -203,9 +218,19 @@
               Training unlocks after the clean dataset has at least five recordings for every label.
             </p>
           </div>
-          <button class="button-primary fit-button" type="button" id="train-model-button" disabled>
-            Train model
-          </button>
+          <div>
+            <label for="model-name-input">Model name (optional)</label>
+            <input
+              id="model-name-input"
+              type="text"
+              maxlength="80"
+              autocomplete="off"
+              placeholder="Example: Friday baseline"
+            />
+            <button class="button-primary fit-button" type="button" id="train-model-button" disabled>
+              Train model
+            </button>
+          </div>
         </section>
       </section>
 
