@@ -12,6 +12,7 @@ from asl_glove.audio import AudioClear
 from asl_glove.captions import CaptionControllerError
 from asl_glove.hub import SensorHub
 from asl_glove.launcher import (
+    CaptionCleanupBudgets,
     CaptionFactories,
     build_application,
     build_caption_controller,
@@ -278,6 +279,24 @@ def test_caption_factories_are_immutable() -> None:
         factories.microphone_factory = recorder.microphone  # type: ignore[misc]
 
 
+def test_caption_cleanup_budgets_cover_adapters_and_controller_exceeds_session() -> None:
+    budgets = CaptionCleanupBudgets()
+
+    assert budgets.session_timeout_s == 12.0
+    assert budgets.adapter_operation_timeout_s == 5.0
+    assert budgets.control_operation_timeout_s == 1.0
+    assert budgets.controller_timeout_s == 14.0
+    assert budgets.controller_timeout_s > budgets.session_timeout_s
+
+    with pytest.raises(ValueError, match=r"controller_timeout_s.*session_timeout_s"):
+        CaptionCleanupBudgets(
+            session_timeout_s=2.0,
+            adapter_operation_timeout_s=1.0,
+            control_operation_timeout_s=0.5,
+            controller_timeout_s=2.0,
+        )
+
+
 def test_disabled_caption_service_constructs_no_caption_or_lcd_component() -> None:
     recorder = FactoryRecorder()
     settings = caption_settings(CAPTION_SERVICE_ENABLED="false", LCD_ENABLED="true")
@@ -329,6 +348,12 @@ async def test_blank_key_keeps_dashboard_and_optional_lcd_available_without_audi
 @pytest.mark.anyio
 async def test_configured_audio_factories_remain_lazy_until_listening_is_enabled() -> None:
     recorder = FactoryRecorder()
+    cleanup_budgets = CaptionCleanupBudgets(
+        session_timeout_s=0.3,
+        adapter_operation_timeout_s=0.08,
+        control_operation_timeout_s=0.03,
+        controller_timeout_s=0.4,
+    )
     controller = build_caption_controller(
         settings=caption_settings(
             AUDIO_DEVICE="plughw:CARD=Device,DEV=0",
@@ -337,6 +362,7 @@ async def test_configured_audio_factories_remain_lazy_until_listening_is_enabled
         ),
         hub=SensorHub(),
         factories=recorder.factories(),
+        cleanup_budgets=cleanup_budgets,
     )
     assert controller is not None
     assert recorder.calls == []
@@ -350,6 +376,7 @@ async def test_configured_audio_factories_remain_lazy_until_listening_is_enabled
         kwargs for name, kwargs in recorder.calls if name == "microphone.factory"
     )
     provider_kwargs = next(kwargs for name, kwargs in recorder.calls if name == "provider.factory")
+    session_kwargs = next(kwargs for name, kwargs in recorder.calls if name == "session.factory")
     assert microphone_kwargs == {
         "device": "plughw:CARD=Device,DEV=0",
         "sample_rate": 24_000,
@@ -358,6 +385,10 @@ async def test_configured_audio_factories_remain_lazy_until_listening_is_enabled
     assert provider_kwargs["model"] == "gpt-realtime-whisper"
     assert provider_kwargs["delay"] == "minimal"
     assert provider_kwargs["api_key"] == "sk-private-test-value"
+    assert session_kwargs["cleanup_timeout_s"] == 0.3
+    assert session_kwargs["operation_timeout_s"] == 0.08
+    assert session_kwargs["control_operation_timeout_s"] == 0.03
+    assert controller._cleanup_timeout_s == 0.4
     await controller.set_listening(False)
     await controller.shutdown()
 
@@ -458,7 +489,10 @@ def test_build_application_shares_one_explicit_hub_with_caption_controller() -> 
 
     assert app.state.caption_controller is not None
     assert app.state.caption_controller.hub is app.state.hub
-    assert app.state.caption_controller._cleanup_timeout_s == 8.0
+    assert app.state.caption_controller._cleanup_timeout_s == 14.0
+    assert (
+        app.state.caption_controller._cleanup_timeout_s > CaptionCleanupBudgets().session_timeout_s
+    )
 
 
 def test_demo_changes_only_sensor_source_and_keeps_real_audio_configuration_lazy() -> None:

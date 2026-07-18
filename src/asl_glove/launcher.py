@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from numbers import Real
 from pathlib import Path
 
 import uvicorn
@@ -14,6 +16,9 @@ from fastapi import FastAPI
 
 from asl_glove.audio import ArecordMicrophone, PcmUtteranceSegmenter
 from asl_glove.caption_runtime import (
+    ADAPTER_OPERATION_TIMEOUT_S,
+    CONTROL_OPERATION_TIMEOUT_S,
+    SESSION_CLEANUP_TIMEOUT_S,
     CaptionMicrophone,
     CaptionProvider,
     CaptionSegmenter,
@@ -45,6 +50,44 @@ class CaptionFactories:
 
 
 DEFAULT_CAPTION_FACTORIES = CaptionFactories()
+
+
+@dataclass(frozen=True, slots=True)
+class CaptionCleanupBudgets:
+    """Outer cleanup windows sized for the real R4 audio adapters.
+
+    Arecord can use four one-second windows to terminate, kill, and drain both
+    pipes. OpenAI can use up to five one-second opening, socket-close, abort,
+    and reap windows. The session covers those ordered adapters plus its local
+    pump/control work; the controller remains a larger outer bound.
+    """
+
+    session_timeout_s: float = SESSION_CLEANUP_TIMEOUT_S
+    adapter_operation_timeout_s: float = ADAPTER_OPERATION_TIMEOUT_S
+    control_operation_timeout_s: float = CONTROL_OPERATION_TIMEOUT_S
+    controller_timeout_s: float = 14.0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "session_timeout_s",
+            "adapter_operation_timeout_s",
+            "control_operation_timeout_s",
+            "controller_timeout_s",
+        ):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, Real)
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"{name} must be a finite positive real number")
+            object.__setattr__(self, name, float(value))
+        if self.controller_timeout_s <= self.session_timeout_s:
+            raise ValueError("controller_timeout_s must exceed session_timeout_s")
+
+
+DEFAULT_CAPTION_CLEANUP_BUDGETS = CaptionCleanupBudgets()
 
 
 class _UnavailableCaptionDisplay:
@@ -80,6 +123,7 @@ def build_caption_controller(
     settings: Settings,
     hub: SensorHub,
     factories: CaptionFactories = DEFAULT_CAPTION_FACTORIES,
+    cleanup_budgets: CaptionCleanupBudgets = DEFAULT_CAPTION_CLEANUP_BUDGETS,
 ) -> CaptionController | None:
     """Compose the optional caption service without opening audio hardware."""
     if not settings.caption_service_enabled:
@@ -142,6 +186,9 @@ def build_caption_controller(
                 microphone=microphone,
                 provider=provider,
                 segmenter=segmenter,
+                cleanup_timeout_s=cleanup_budgets.session_timeout_s,
+                operation_timeout_s=cleanup_budgets.adapter_operation_timeout_s,
+                control_operation_timeout_s=cleanup_budgets.control_operation_timeout_s,
             )
 
         session_factory = create_caption_session
@@ -155,7 +202,7 @@ def build_caption_controller(
         hub=hub,
         session_factory=session_factory,
         display=display,
-        cleanup_timeout_s=8.0,
+        cleanup_timeout_s=cleanup_budgets.controller_timeout_s,
         unavailable_reason=unavailable_reason,
     )
     controller_holder.append(controller)
@@ -168,6 +215,7 @@ def build_application(
     environ: Mapping[str, str] | None = None,
     demo: bool = False,
     caption_factories: CaptionFactories = DEFAULT_CAPTION_FACTORIES,
+    caption_cleanup_budgets: CaptionCleanupBudgets = DEFAULT_CAPTION_CLEANUP_BUDGETS,
 ) -> FastAPI:
     settings = load_settings(env_path=env_path, environ=environ, demo=demo)
     source = create_sensor_source(settings)
@@ -176,6 +224,7 @@ def build_application(
         settings=settings,
         hub=hub,
         factories=caption_factories,
+        cleanup_budgets=caption_cleanup_budgets,
     )
     app = create_app(
         hub=hub,

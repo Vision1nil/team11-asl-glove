@@ -157,9 +157,8 @@ class FakeSegmenter:
         return [AudioClear()]
 
 
-def test_default_session_cleanup_bound_is_six_seconds_below_controller_limit() -> None:
-    assert SESSION_CLEANUP_TIMEOUT_S == 6.0
-    assert SESSION_CLEANUP_TIMEOUT_S < 8.0
+def test_default_session_cleanup_bound_covers_ordered_adapter_cleanup() -> None:
+    assert SESSION_CLEANUP_TIMEOUT_S == 12.0
 
 
 @pytest.mark.anyio
@@ -486,6 +485,26 @@ class CancellationResistantMicrophone(FakeMicrophone):
             raise
 
 
+class ShieldedBoundedCloseProvider(FakeProvider):
+    def __init__(self, events: list[str], *, child_duration_s: float) -> None:
+        super().__init__(events)
+        self.child_duration_s = child_duration_s
+        self.close_cancellations = 0
+        self.close_finished = asyncio.Event()
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.events.append("provider.close")
+        child = asyncio.create_task(asyncio.sleep(self.child_duration_s))
+        while not child.done():
+            try:
+                await asyncio.shield(child)
+            except asyncio.CancelledError:
+                self.close_cancellations += 1
+        child.result()
+        self.close_finished.set()
+
+
 class CancellationResistantProvider(FakeProvider):
     def __init__(self, events: list[str]) -> None:
         super().__init__(events)
@@ -538,6 +557,7 @@ async def test_total_cleanup_is_bounded_and_reaps_cooperative_owned_tasks() -> N
         segmenter=FakeSegmenter(),
         cleanup_timeout_s=0.2,
         operation_timeout_s=0.02,
+        control_operation_timeout_s=0.02,
     )
     await session.start()
     receiving = asyncio.create_task(session.receive())
@@ -560,6 +580,36 @@ async def test_total_cleanup_is_bounded_and_reaps_cooperative_owned_tasks() -> N
 
 
 @pytest.mark.anyio
+async def test_cleanup_reaps_adapter_that_shields_its_bounded_child() -> None:
+    events: list[str] = []
+    microphone = FakeMicrophone(events)
+    provider = ShieldedBoundedCloseProvider(
+        events,
+        child_duration_s=0.08,
+    )
+    session = R4CaptionSession(
+        microphone=microphone,
+        provider=provider,
+        segmenter=FakeSegmenter(),
+        cleanup_timeout_s=0.2,
+        operation_timeout_s=0.02,
+        control_operation_timeout_s=0.02,
+    )
+    await session.start()
+    started_at = asyncio.get_running_loop().time()
+
+    try:
+        await asyncio.wait_for(session.stop(), timeout=0.4)
+        cleanup_elapsed = asyncio.get_running_loop().time() - started_at
+
+        assert cleanup_elapsed >= 0.07
+        assert provider.close_cancellations >= 1
+        assert session.pending_task_count == 0
+    finally:
+        await asyncio.wait_for(provider.close_finished.wait(), timeout=0.5)
+
+
+@pytest.mark.anyio
 async def test_controller_stop_stays_bounded_with_real_session_hung_io() -> None:
     events: list[str] = []
     microphone = CancellationResistantMicrophone(events)
@@ -570,6 +620,7 @@ async def test_controller_stop_stays_bounded_with_real_session_hung_io() -> None
         segmenter=FakeSegmenter(),
         cleanup_timeout_s=0.2,
         operation_timeout_s=0.02,
+        control_operation_timeout_s=0.02,
     )
     controller = CaptionController(
         hub=SensorHub(),
