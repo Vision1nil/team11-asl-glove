@@ -545,6 +545,47 @@ async function testPutTimeoutAbortsAndAlsoReconcilesFromWebSocket() {
   environment.unload();
 }
 
+async function testErrorStateClearsListeningAndReturnsToNotListening() {
+  const environment = createEnvironment();
+  const socket = environment.sockets[0];
+  socket.emit("open");
+  sendCaptionState(
+    socket,
+    captionState({
+      available: true,
+      enabled: false,
+      status: "error",
+      message: "Unable to stop caption listening.",
+      last_error: "Unable to stop caption listening.",
+    }),
+  );
+
+  assert.equal(environment.elements.control.textContent, "Clear error");
+
+  let requestBody = null;
+  environment.setFetch((_url, options) => {
+    requestBody = options.body;
+    return Promise.resolve({ ok: true, status: 200 });
+  });
+  environment.elements.control.dispatch("click");
+  await flushPromises();
+
+  assert.deepEqual(JSON.parse(requestBody), { enabled: false });
+
+  sendCaptionState(
+    socket,
+    captionState({
+      available: true,
+      enabled: false,
+      status: "not_listening",
+      message: "Not listening",
+    }),
+    2,
+  );
+  assert.equal(environment.elements.offMessage.textContent, "NOT LISTENING");
+  environment.unload();
+}
+
 async function testUnloadClearsTimersAndAbortsAnActivePut() {
   const environment = createEnvironment();
   const socket = environment.sockets[0];
@@ -586,6 +627,7 @@ const tests = [
   testMissingAndMalformedCaptionSectionsAreUnreadable,
   testMissingWebSocketConfirmationForcesFreshReconciliation,
   testPutTimeoutAbortsAndAlsoReconcilesFromWebSocket,
+  testErrorStateClearsListeningAndReturnsToNotListening,
   testUnloadClearsTimersAndAbortsAnActivePut,
 ];
 

@@ -267,7 +267,6 @@ class CaptionState:
         self._status = "starting"
         self._message = "Starting listening"
         self._last_error = None
-        self._display_error = None
         return self.snapshot
 
     def mark_listening(self) -> CaptionSnapshot:
@@ -324,13 +323,12 @@ class CaptionState:
         return self.snapshot
 
     def stop(self) -> CaptionSnapshot:
-        """Disable listening and discard every session transcript and error."""
+        """Disable listening and discard speech state without hiding LCD faults."""
         self._transcript.clear()
         self._enabled = False
         self._status = "not_listening"
         self._message = "Not listening"
         self._last_error = None
-        self._display_error = None
         return self.snapshot
 
 
@@ -400,6 +398,16 @@ def _consume_task_result(task: asyncio.Task[object]) -> None:
         task.result()
 
 
+def _task_succeeded(task: asyncio.Task[object]) -> bool:
+    if not task.done() or task.cancelled():
+        return False
+    try:
+        task.result()
+    except (asyncio.CancelledError, Exception):
+        return False
+    return True
+
+
 class CaptionController:
     """Race-safe owner of the speech session, dashboard state, and LCD view.
 
@@ -442,6 +450,7 @@ class CaptionController:
         self._shutdown_complete = False
         self._shutdown_task: asyncio.Task[None] | None = None
         self._display_closed = False
+        self._cleanup_failed = False
 
     @property
     def worker_running(self) -> bool:
@@ -497,6 +506,11 @@ class CaptionController:
                     raise CaptionControllerError(
                         "captions_not_running",
                         "Caption listening is not running on this R4.",
+                    )
+                if self._cleanup_failed:
+                    raise CaptionControllerError(
+                        "caption_stop_failed",
+                        "Unable to stop caption listening.",
                     )
                 if self._session_factory is None or not self._state.snapshot.available:
                     if self._unavailable_reason is not None:
@@ -567,12 +581,19 @@ class CaptionController:
     async def _disable(self) -> CaptionSnapshot:
         shutdown_task: asyncio.Task[CaptionSnapshot] | None = None
         off_snapshot: CaptionSnapshot | None = None
+        failure: CaptionControllerError | None = None
         async with self._lock:
             active = self._active
             if active is None:
                 self._desired_enabled = False
                 self._generation += 1
-                off_snapshot = self._state.stop()
+                if self._cleanup_failed:
+                    failure = CaptionControllerError(
+                        "caption_stop_failed",
+                        "Unable to stop caption listening.",
+                    )
+                else:
+                    off_snapshot = self._state.stop()
             else:
                 if active.shutdown_task is None:
                     self._desired_enabled = False
@@ -584,6 +605,8 @@ class CaptionController:
                     )
                 shutdown_task = active.shutdown_task
 
+        if failure is not None:
+            raise failure
         if off_snapshot is not None:
             await self._publish(off_snapshot)
             return await self.current_snapshot()
@@ -645,12 +668,21 @@ class CaptionController:
             if failure_snapshot is not None:
                 await self._publish(failure_snapshot)
         finally:
-            await self._stop_run_once(run)
+            cleanup_succeeded = await self._stop_run_once(run)
+            cleanup_failure_snapshot: CaptionSnapshot | None = None
             async with self._lock:
                 if self._active is run and run.shutdown_task is None:
                     self._active = None
+                    if not cleanup_succeeded:
+                        self._cleanup_failed = True
+                        self._state.set_available(False)
+                        cleanup_failure_snapshot = self._state.fail(
+                            "Unable to stop caption listening."
+                        )
                 if not run.ready.done() and run.shutdown_task is None:
                     run.ready.set_result(self._state.snapshot)
+            if cleanup_failure_snapshot is not None:
+                await self._publish(cleanup_failure_snapshot)
 
     def _run_is_current(self, run: _CaptionRun) -> bool:
         return (
@@ -678,7 +710,7 @@ class CaptionController:
         # the time left after the shared session-stop task.
         cleanup_deadline = asyncio.get_running_loop().time() + self._cleanup_timeout_s
         await self._publish(stopping)
-        await self._stop_run_once(run, deadline=cleanup_deadline)
+        cleanup_succeeded = await self._stop_run_once(run, deadline=cleanup_deadline)
         lifecycle = run.lifecycle_task
         if lifecycle is not None and lifecycle is not asyncio.current_task():
             if not lifecycle.done():
@@ -688,18 +720,35 @@ class CaptionController:
         async with self._lock:
             if self._active is run:
                 self._active = None
-            stopped = self._state.stop()
-            if not run.ready.done():
-                run.ready.set_result(stopped)
-        await self._publish(stopped)
-        return stopped
+            if cleanup_succeeded:
+                result = self._state.stop()
+                if not run.ready.done():
+                    run.ready.set_result(result)
+            else:
+                self._cleanup_failed = True
+                self._state.set_available(False)
+                result = self._state.fail("Unable to stop caption listening.")
+                if not run.ready.done():
+                    run.ready.set_exception(
+                        CaptionControllerError(
+                            "caption_stop_failed",
+                            "Unable to stop caption listening.",
+                        )
+                    )
+        await self._publish(result)
+        if not cleanup_succeeded:
+            raise CaptionControllerError(
+                "caption_stop_failed",
+                "Unable to stop caption listening.",
+            )
+        return result
 
     async def _stop_run_once(
         self,
         run: _CaptionRun,
         *,
         deadline: float | None = None,
-    ) -> None:
+    ) -> bool:
         async with self._lock:
             if run.stop_task is None:
                 run.stop_task = asyncio.create_task(
@@ -707,16 +756,16 @@ class CaptionController:
                     name=f"caption-session-cleanup-{run.generation}",
                 )
             stop_task = run.stop_task
-        await self._wait_task_bounded(stop_task, deadline=deadline)
+        return await self._wait_task_bounded(stop_task, deadline=deadline)
 
     async def _wait_task_bounded(
         self,
         task: asyncio.Task[object],
         *,
         deadline: float | None = None,
-    ) -> None:
+    ) -> bool:
         if task is asyncio.current_task():
-            return
+            return True
         loop = asyncio.get_running_loop()
         if deadline is None:
             deadline = loop.time() + self._cleanup_timeout_s
@@ -725,8 +774,8 @@ class CaptionController:
         if task not in done:
             task.cancel()
             task.add_done_callback(_consume_task_result)
-            return
-        _consume_task_result(task)
+            return False
+        return _task_succeeded(task)
 
     async def _publish(
         self,
@@ -788,7 +837,11 @@ class CaptionController:
 
     async def _perform_shutdown(self) -> None:
         try:
-            await self._disable()
+            try:
+                await self._disable()
+            except CaptionControllerError as exc:
+                if exc.code != "caption_stop_failed":
+                    raise
         finally:
             try:
                 if self._display is not None and not self._display_closed:

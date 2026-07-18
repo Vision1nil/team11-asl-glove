@@ -248,6 +248,8 @@ function renderControl() {
     setTextIfChanged(elements.control, "Starting microphone");
   } else if (status === "stopping") {
     setTextIfChanged(elements.control, "Stopping microphone");
+  } else if (status === "error") {
+    setTextIfChanged(elements.control, "Clear error");
   } else {
     setTextIfChanged(
       elements.control,
@@ -503,7 +505,7 @@ function connect() {
 
 elements.control.addEventListener("click", () => {
   if (elements.control.disabled) return;
-  const enabled = !latestCaptions.enabled;
+  const enabled = latestCaptions.status === "error" ? false : !latestCaptions.enabled;
   void requestListening(enabled);
 });
 

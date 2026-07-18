@@ -24,8 +24,14 @@ class CloseFailingDemoSource(DemoSensorSource):
 
 
 class WebCaptionSession:
-    def __init__(self, *, fail_start: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_start: bool = False,
+        fail_stop: bool = False,
+    ) -> None:
         self.fail_start = fail_start
+        self.fail_stop = fail_stop
         self.start_calls = 0
         self.stop_calls = 0
         self.events: asyncio.Queue[TranscriptionEvent | Exception] = asyncio.Queue()
@@ -43,6 +49,8 @@ class WebCaptionSession:
 
     async def stop(self) -> None:
         self.stop_calls += 1
+        if self.fail_stop:
+            raise RuntimeError("Authorization: Bearer sk-never-expose")
 
 
 def test_health_and_status_are_separate_from_sensor_connection() -> None:
@@ -279,6 +287,36 @@ def test_caption_start_failure_returns_safe_503() -> None:
         "message": "Unable to start caption listening.",
     }
     assert "sk-" not in response.text
+
+
+def test_caption_stop_failure_returns_safe_503_and_never_claims_not_listening() -> None:
+    hub = SensorHub()
+    session = WebCaptionSession(fail_stop=True)
+    controller = CaptionController(hub=hub, session_factory=lambda: session)
+    app = create_app(hub=hub, caption_controller=controller)
+
+    with TestClient(app) as client:
+        enabled = client.put("/api/captions/listening", json={"enabled": True})
+        response = client.put("/api/captions/listening", json={"enabled": False})
+        status = client.get("/api/status")
+
+    assert enabled.status_code == 200
+    assert response.status_code == 503
+    assert response.json()["detail"] == {
+        "code": "caption_stop_failed",
+        "message": "Unable to stop caption listening.",
+    }
+    assert "sk-" not in response.text
+    assert status.json()["captions"] == {
+        "available": False,
+        "enabled": False,
+        "status": "error",
+        "message": "Unable to stop caption listening.",
+        "partial": "",
+        "finalized": [],
+        "last_error": "Unable to stop caption listening.",
+        "display_error": None,
+    }
 
 
 def test_two_websocket_clients_receive_caption_transitions_and_text() -> None:

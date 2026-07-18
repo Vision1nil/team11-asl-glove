@@ -157,7 +157,7 @@ def test_controller_cleanup_timeout_must_be_finite(timeout: float) -> None:
         )
 
 
-def test_start_always_clears_previous_transcript_and_errors() -> None:
+def test_start_clears_speech_but_preserves_a_persistent_display_error() -> None:
     state = CaptionState(available=True)
     state.start()
     state.mark_listening()
@@ -177,7 +177,7 @@ def test_start_always_clears_previous_transcript_and_errors() -> None:
         partial="",
         finalized=(),
         last_error=None,
-        display_error=None,
+        display_error="old LCD error",
     )
 
 
@@ -248,7 +248,7 @@ def test_history_limit_must_be_positive() -> None:
         TranscriptAssembler(history_limit=0)
 
 
-def test_stop_clears_session_and_returns_exact_not_listening_lcd_body() -> None:
+def test_stop_clears_speech_but_preserves_display_error_and_exact_lcd_body() -> None:
     state = CaptionState(available=True, history_limit=4)
     state.start()
     state.mark_listening()
@@ -268,7 +268,7 @@ def test_stop_clears_session_and_returns_exact_not_listening_lcd_body() -> None:
         partial="",
         finalized=(),
         last_error=None,
-        display_error=None,
+        display_error="display failed",
     )
     assert state.display_view() == CaptionDisplayView(
         status="not_listening",
@@ -575,15 +575,19 @@ async def test_explicit_stop_shares_one_cleanup_deadline_across_owned_tasks() ->
     started_at = asyncio.get_running_loop().time()
 
     try:
-        stopped = await asyncio.wait_for(
-            controller.set_listening(False),
-            timeout=0.5,
-        )
+        with pytest.raises(CaptionControllerError) as captured:
+            await asyncio.wait_for(
+                controller.set_listening(False),
+                timeout=0.5,
+            )
         cleanup_elapsed = asyncio.get_running_loop().time() - started_at
         await asyncio.wait_for(stop_cancelled.wait(), timeout=0.2)
         await asyncio.wait_for(receive_cancelled.wait(), timeout=0.2)
 
-        assert stopped.status == "not_listening"
+        snapshot = await controller.current_snapshot()
+        assert captured.value.code == "caption_stop_failed"
+        assert snapshot.status == "error"
+        assert snapshot.available is False
         assert session.stop_calls == 1
         assert cleanup_elapsed <= cleanup_timeout_s + scheduler_tolerance_s
     finally:

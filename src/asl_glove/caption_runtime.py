@@ -276,18 +276,20 @@ class R4CaptionSession:
 
     async def _stop_once(self) -> None:
         deadline = asyncio.get_running_loop().time() + self._cleanup_timeout_s
+        cleanup_tasks: list[asyncio.Task[object]] = []
         async with self._lock:
             start_task = self._start_task
             pump_task = self._pump_task
 
         # This is the externally important order: no more microphone bytes can
         # enter the pump before the provider buffer is explicitly discarded.
-        microphone_closed = await self._run_external(
+        microphone_task, microphone_closed = await self._run_external(
             self._microphone.close,
             name="r4-caption-microphone-close",
             deadline=deadline,
             timeout_s=self._operation_timeout_s,
         )
+        cleanup_tasks.append(microphone_task)
 
         if pump_task is not None:
             if microphone_closed:
@@ -303,12 +305,13 @@ class R4CaptionSession:
             self._segmenter.stop()
         if not self._clear_attempted:
             self._clear_attempted = True
-            await self._run_external(
+            clear_task, _ = await self._run_external(
                 lambda: self._provider.send(AudioClear()),
                 name="r4-caption-provider-clear",
                 deadline=deadline,
                 timeout_s=self._control_operation_timeout_s,
             )
+            cleanup_tasks.append(clear_task)
 
         async with self._lock:
             receive_task = self._receive_task
@@ -317,12 +320,13 @@ class R4CaptionSession:
 
         # Closing the provider is what interrupts a handshake that deliberately
         # absorbs task cancellation. The clear attempt above always comes first.
-        await self._run_external(
+        provider_close_task, _ = await self._run_external(
             self._provider.close,
             name="r4-caption-provider-close",
             deadline=deadline,
             timeout_s=self._operation_timeout_s,
         )
+        cleanup_tasks.append(provider_close_task)
 
         if (
             start_task is not None
@@ -341,6 +345,8 @@ class R4CaptionSession:
         async with self._lock:
             self._started = False
             self._stopped = True
+        if not all(self._task_succeeded(task) for task in cleanup_tasks):
+            raise CaptionRuntimeError("Unable to fully stop the caption session.")
 
     async def _run_external(
         self,
@@ -349,16 +355,17 @@ class R4CaptionSession:
         name: str,
         deadline: float,
         timeout_s: float,
-    ) -> bool:
+    ) -> tuple[asyncio.Task[object], bool]:
         async def run() -> object:
             return await operation()
 
-        task = self._spawn(run(), name=name)
-        return await self._wait_then_cancel(
-            cast(asyncio.Task[object], task),
+        task = cast(asyncio.Task[object], self._spawn(run(), name=name))
+        succeeded = await self._wait_then_cancel(
+            task,
             deadline=deadline,
             timeout_s=timeout_s,
         )
+        return task, succeeded
 
     async def _wait_then_cancel(
         self,
@@ -368,15 +375,15 @@ class R4CaptionSession:
         timeout_s: float,
     ) -> bool:
         if task.done():
-            return True
+            return self._task_succeeded(task)
         loop = asyncio.get_running_loop()
         operation_budget = min(timeout_s, max(0.0, deadline - loop.time()))
         if operation_budget > 0 and await self._wait_until(task, operation_budget):
-            return True
+            return self._task_succeeded(task)
 
         if not task.done():
             task.cancel()
-        return task.done()
+        return self._task_succeeded(task)
 
     async def _wait_for_cancelled_task(
         self,
@@ -426,3 +433,13 @@ class R4CaptionSession:
     async def _wait_until(task: asyncio.Task[object], timeout_s: float) -> bool:
         done, _ = await asyncio.wait((task,), timeout=timeout_s)
         return task in done
+
+    @staticmethod
+    def _task_succeeded(task: asyncio.Task[object]) -> bool:
+        if not task.done() or task.cancelled():
+            return False
+        try:
+            task.result()
+        except (asyncio.CancelledError, Exception):
+            return False
+        return True

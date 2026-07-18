@@ -10,7 +10,7 @@ from asl_glove.caption_runtime import (
     CaptionRuntimeError,
     R4CaptionSession,
 )
-from asl_glove.captions import CaptionController
+from asl_glove.captions import CaptionController, CaptionControllerError
 from asl_glove.hub import SensorHub
 from asl_glove.openai_transcription import TranscriptDelta, TranscriptionEvent
 
@@ -22,10 +22,12 @@ class FakeMicrophone:
         *,
         start_error: Exception | None = None,
         close_gate: asyncio.Event | None = None,
+        close_error: Exception | None = None,
     ) -> None:
         self.events = events
         self.start_error = start_error
         self.close_gate = close_gate
+        self.close_error = close_error
         self.start_calls = 0
         self.close_calls = 0
         self.frames_entered = asyncio.Event()
@@ -54,6 +56,8 @@ class FakeMicrophone:
         self.close_entered.set()
         if self.close_gate is not None:
             await self.close_gate.wait()
+        if self.close_error is not None:
+            raise self.close_error
         self._frames.put_nowait(None)
 
     def emit(self, item: bytes | BaseException | None) -> None:
@@ -68,11 +72,15 @@ class FakeProvider:
         open_gate: asyncio.Event | None = None,
         open_error: Exception | None = None,
         send_gate: asyncio.Event | None = None,
+        clear_error: Exception | None = None,
+        close_error: Exception | None = None,
     ) -> None:
         self.events = events
         self.open_gate = open_gate
         self.open_error = open_error
         self.send_gate = send_gate
+        self.clear_error = clear_error
+        self.close_error = close_error
         self.open_entered = asyncio.Event()
         self.send_entered = asyncio.Event()
         self.open_calls = 0
@@ -106,6 +114,8 @@ class FakeProvider:
                     event.set()
             if isinstance(action, AudioClear):
                 self.events.append("provider.clear")
+                if self.clear_error is not None:
+                    raise self.clear_error
             elif isinstance(action, AudioCommit):
                 self.events.append("provider.commit")
             else:
@@ -131,6 +141,8 @@ class FakeProvider:
     async def close(self) -> None:
         self.close_calls += 1
         self.events.append("provider.close")
+        if self.close_error is not None:
+            raise self.close_error
 
     def emit(self, event: TranscriptionEvent) -> None:
         self._received.put_nowait(event)
@@ -310,6 +322,45 @@ async def test_stop_is_idempotent_and_orders_mic_clear_receive_cancel_provider()
     assert events.index("microphone.close") < events.index("provider.clear")
     assert events.index("provider.clear") < events.index("provider.receive.cancel")
     assert events.index("provider.receive.cancel") < events.index("provider.close")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "failure_at",
+    ["microphone_close", "provider_clear", "provider_close"],
+)
+async def test_stop_surfaces_sanitized_cleanup_failure_after_attempting_every_resource(
+    failure_at: str,
+) -> None:
+    secret = "sk-private-cleanup-detail"
+    events: list[str] = []
+    microphone = FakeMicrophone(
+        events,
+        close_error=RuntimeError(secret) if failure_at == "microphone_close" else None,
+    )
+    provider = FakeProvider(
+        events,
+        clear_error=RuntimeError(secret) if failure_at == "provider_clear" else None,
+        close_error=RuntimeError(secret) if failure_at == "provider_close" else None,
+    )
+    session = R4CaptionSession(
+        microphone=microphone,
+        provider=provider,
+        segmenter=FakeSegmenter(),
+    )
+    await session.start()
+
+    with pytest.raises(CaptionRuntimeError) as captured:
+        await session.stop()
+
+    assert str(captured.value) == "Unable to fully stop the caption session."
+    assert secret not in str(captured.value)
+    assert microphone.close_calls == 1
+    assert sum(isinstance(action, AudioClear) for action in provider.sent) == 1
+    assert provider.close_calls == 1
+    assert events.index("microphone.close") < events.index("provider.clear")
+    assert events.index("provider.clear") < events.index("provider.close")
+    assert session.pending_task_count == 0
 
 
 @pytest.mark.anyio
@@ -564,7 +615,8 @@ async def test_total_cleanup_is_bounded_and_reaps_cooperative_owned_tasks() -> N
     await asyncio.wait_for(provider.receive_entered.wait(), timeout=0.5)
 
     started_at = asyncio.get_running_loop().time()
-    await asyncio.wait_for(session.stop(), timeout=0.5)
+    with pytest.raises(CaptionRuntimeError, match="Unable to fully stop"):
+        await asyncio.wait_for(session.stop(), timeout=0.5)
     cleanup_elapsed = asyncio.get_running_loop().time() - started_at
     with suppress(asyncio.CancelledError):
         await receiving
@@ -604,6 +656,7 @@ async def test_cleanup_reaps_adapter_that_shields_its_bounded_child() -> None:
 
         assert cleanup_elapsed >= 0.07
         assert provider.close_cancellations >= 1
+        assert provider.close_finished.is_set()
         assert session.pending_task_count == 0
     finally:
         await asyncio.wait_for(provider.close_finished.wait(), timeout=0.5)
@@ -631,9 +684,16 @@ async def test_controller_stop_stays_bounded_with_real_session_hung_io() -> None
     await controller.set_listening(True)
     await asyncio.wait_for(provider.receive_entered.wait(), timeout=0.5)
 
-    stopped = await asyncio.wait_for(controller.set_listening(False), timeout=1.1)
+    with pytest.raises(CaptionControllerError) as captured:
+        await asyncio.wait_for(controller.set_listening(False), timeout=1.1)
 
-    assert stopped.status == "not_listening"
+    snapshot = await controller.current_snapshot()
+    assert captured.value.code == "caption_stop_failed"
+    assert captured.value.message == "Unable to stop caption listening."
+    assert snapshot.status == "error"
+    assert snapshot.available is False
+    assert snapshot.enabled is False
+    assert snapshot.last_error == "Unable to stop caption listening."
     assert controller.worker_running is False
     assert session.pending_task_count == 0
     await controller.shutdown()
