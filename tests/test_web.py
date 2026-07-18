@@ -230,6 +230,29 @@ def test_caption_endpoint_returns_safe_503_when_service_is_unavailable() -> None
     }
 
 
+def test_app_adopts_caption_controller_hub_when_hub_is_omitted() -> None:
+    hub = SensorHub()
+    session = WebCaptionSession()
+    controller = CaptionController(hub=hub, session_factory=lambda: session)
+    app = create_app(caption_controller=controller)
+
+    assert app.state.hub is hub
+
+    with TestClient(app) as client:
+        enabled = client.put("/api/captions/listening", json={"enabled": True})
+        status = client.get("/api/status")
+
+    assert enabled.status_code == 200
+    assert status.json()["captions"]["status"] == "listening"
+
+
+def test_app_rejects_a_caption_controller_connected_to_a_different_hub() -> None:
+    controller = CaptionController(hub=SensorHub(), session_factory=None)
+
+    with pytest.raises(ValueError, match="same SensorHub"):
+        create_app(hub=SensorHub(), caption_controller=controller)
+
+
 def test_caption_start_failure_returns_safe_503() -> None:
     hub = SensorHub()
     session = WebCaptionSession(fail_start=True)

@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi import status as http_status
@@ -49,7 +49,14 @@ def create_app(
     data_root: str | Path | None = None,
     model_root: str | Path | None = None,
 ) -> FastAPI:
-    sensor_hub = hub if hub is not None else SensorHub()
+    if hub is not None and caption_controller is not None and caption_controller.hub is not hub:
+        raise ValueError("caption_controller and create_app must use the same SensorHub")
+    if hub is not None:
+        sensor_hub = hub
+    elif caption_controller is not None:
+        sensor_hub = cast(SensorHub, caption_controller.hub)
+    else:
+        sensor_hub = SensorHub()
     sensor_packets = packet_feed if packet_feed is not None else PacketFeed()
     assets = Path(static_root)
     if (data_root is None) != (model_root is None):
