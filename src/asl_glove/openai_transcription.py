@@ -25,6 +25,7 @@ import math
 import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -216,6 +217,13 @@ def _item_id(event: Mapping[str, object]) -> str | None:
     return value
 
 
+def _reap_task_result(task: asyncio.Task[None]) -> None:
+    """Observe a detached task result without logging or changing its outcome."""
+
+    with suppress(asyncio.CancelledError, Exception):
+        task.result()
+
+
 class OpenAITranscriptionSession:
     """One reusable, explicitly managed OpenAI Realtime transcription session."""
 
@@ -323,6 +331,7 @@ class OpenAITranscriptionSession:
                             self._open_once(self._generation),
                             name="openai-transcription-open",
                         )
+                        opening_task.add_done_callback(_reap_task_result)
                         self._opening_task = opening_task
                         self._opening_generation = self._generation
                 else:

@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 from typing import Any
 
@@ -660,6 +661,41 @@ async def test_close_is_bounded_when_connector_suppresses_cancellation() -> None
     assert session._opening_task is None
     assert session._closing_task is None
     assert session._websocket is None
+
+
+@pytest.mark.anyio
+async def test_cancelled_public_open_reaps_late_internal_failure() -> None:
+    websocket = FakeWebSocket()
+    connector = GatedConnector(websocket, suppress_cancellation=True)
+    session = session_for(connector, close_timeout_s=0.01)
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    unhandled_contexts: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: unhandled_contexts.append(context))
+    open_task = asyncio.create_task(session.open())
+
+    try:
+        await asyncio.wait_for(connector.started.wait(), timeout=0.2)
+        open_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(open_task, timeout=0.2)
+        assert session._opening_task is not None
+
+        connector.release.set()
+        for _ in range(100):
+            if session._opening_task is None:
+                break
+            await asyncio.sleep(0)
+        assert session._opening_task is None
+        gc.collect()
+        await asyncio.sleep(0)
+
+        assert unhandled_contexts == []
+        assert websocket.close_calls == 1
+        assert session._websocket is None
+    finally:
+        connector.release.set()
+        loop.set_exception_handler(previous_handler)
 
 
 @pytest.mark.anyio
