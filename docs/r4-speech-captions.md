@@ -204,6 +204,11 @@ Broadcom names, not sequential physical-header numbers.
 | `RST` | GPIO24 | 18 | Display reset |
 | `BL` / `LITE` | disconnected, or held at 3.3V/high | — | Backlight |
 
+`CE0` is the native hardware chip-select owned by `/dev/spidev0.0`. When
+`LCD_CS_PIN=CE0`, the display adapter leaves chip-select to the SPI driver and
+does not claim GPIO8 a second time. A different symbolic chip-select remains a
+manual GPIO setting.
+
 Leave `MISO`, SD-card, and touchscreen pins disconnected for this feature. When
 `BL` is disconnected because the display board pulls it high, leave
 `LCD_BACKLIGHT_PIN=` blank. Do not connect `BL` to a GPIO unless the

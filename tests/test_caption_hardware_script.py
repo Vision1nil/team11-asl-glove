@@ -530,6 +530,8 @@ def test_documentation_preserves_friday_serial_path_and_exact_r4_setup() -> None
     assert "OPENAI_API_KEY=sk-" not in guide
     assert "raspi-config nonint do_spi 0" in guide
     assert "/dev/spidev0.0" in guide
+    assert "native hardware chip-select" in guide
+    assert "does not claim GPIO8 a second time" in guide
     assert "plughw:CARD=Device,DEV=0" in guide
     assert "--file-type raw" in guide
     assert "--type raw" not in guide

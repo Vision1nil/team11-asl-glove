@@ -30,6 +30,7 @@ MAX_RENDER_TEXT_CHARS = 4_096
 # linear in input length with a small constant upper bound.
 MAX_WORD_FRAGMENT_CHARS = 128
 LANDSCAPE_ROTATIONS = frozenset({90, 270})
+HARDWARE_SPI_CHIP_SELECT = "CE0"
 
 PAPER = (247, 244, 236)
 INK = (27, 30, 35)
@@ -626,8 +627,14 @@ def create_display_sink(
     gpio: list[object] = []
     backlight_gpio: object | None = None
     try:
-        for pin in resolved[:3]:
-            gpio.append(digitalio.DigitalInOut(pin))  # type: ignore[attr-defined]
+        chip_select_gpio: object | None = None
+        if chip_select != HARDWARE_SPI_CHIP_SELECT:
+            chip_select_gpio = digitalio.DigitalInOut(resolved[0])  # type: ignore[attr-defined]
+            gpio.append(chip_select_gpio)
+        data_command_gpio = digitalio.DigitalInOut(resolved[1])  # type: ignore[attr-defined]
+        gpio.append(data_command_gpio)
+        reset_gpio = digitalio.DigitalInOut(resolved[2])  # type: ignore[attr-defined]
+        gpio.append(reset_gpio)
         if backlight is not None:
             backlight_gpio = digitalio.DigitalInOut(resolved[3])  # type: ignore[attr-defined]
             gpio.append(backlight_gpio)
@@ -636,9 +643,9 @@ def create_display_sink(
         spi = board.SPI()  # type: ignore[attr-defined]
         driver = st7789.ST7789(  # type: ignore[attr-defined]
             spi,
-            cs=gpio[0],
-            dc=gpio[1],
-            rst=gpio[2],
+            cs=chip_select_gpio,
+            dc=data_command_gpio,
+            rst=reset_gpio,
             width=240,
             height=320,
             rotation=rotation,

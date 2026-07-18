@@ -281,8 +281,11 @@ class FakeDigitalIO:
 
     def __init__(self) -> None:
         self.created: list[FakeGPIO] = []
+        self.failure_at: int | None = None
 
     def DigitalInOut(self, pin: object) -> FakeGPIO:
+        if self.failure_at is not None and len(self.created) == self.failure_at:
+            raise RuntimeError("gpio-secret")
         gpio = FakeGPIO(pin)
         self.created.append(gpio)
         return gpio
@@ -329,6 +332,7 @@ def fake_hardware_modules(
     spi = FakeSPI()
     board = SimpleNamespace(
         CE0=object(),
+        D5=object(),
         D25=object(),
         D24=object(),
         D18=object(),
@@ -366,9 +370,9 @@ def test_enabled_factory_configures_real_native_panel_and_symbolic_gpio() -> Non
     driver = st7789.instances[0]
     assert driver.spi is board.SPI()
     assert driver.kwargs == {
-        "cs": digitalio.created[0],
-        "dc": digitalio.created[1],
-        "rst": digitalio.created[2],
+        "cs": None,
+        "dc": digitalio.created[0],
+        "rst": digitalio.created[1],
         "width": 240,
         "height": 320,
         "rotation": 90,
@@ -376,8 +380,28 @@ def test_enabled_factory_configures_real_native_panel_and_symbolic_gpio() -> Non
     }
     assert driver.inputs == [frame]
     assert driver.images[0].size == (240, 320)
-    assert digitalio.created[3].direction is digitalio.Direction.OUTPUT
-    assert digitalio.created[3].value is False
+    assert digitalio.created[2].direction is digitalio.Direction.OUTPUT
+    assert digitalio.created[2].value is False
+    assert all(gpio.deinit_calls == 1 for gpio in digitalio.created)
+
+
+def test_non_ce0_chip_select_remains_an_explicit_gpio() -> None:
+    importer, board, digitalio, st7789 = fake_hardware_modules()
+
+    sink = create_display_sink(
+        enabled=True,
+        chip_select="D5",
+        data_command="D25",
+        reset="D24",
+        module_importer=importer,
+    )
+    sink.close()
+
+    driver = st7789.instances[0]
+    assert [gpio.pin for gpio in digitalio.created] == [board.D5, board.D25, board.D24]
+    assert driver.kwargs["cs"] is digitalio.created[0]
+    assert driver.kwargs["dc"] is digitalio.created[1]
+    assert driver.kwargs["rst"] is digitalio.created[2]
     assert all(gpio.deinit_calls == 1 for gpio in digitalio.created)
 
 
@@ -492,8 +516,21 @@ def test_enabled_factory_cleans_partial_gpio_after_sanitized_init_failure() -> N
 
     assert "initialization failed" in str(caught.value)
     assert "private-value" not in str(caught.value)
-    assert len(digitalio.created) == 3
+    assert len(digitalio.created) == 2
     assert all(gpio.deinit_calls == 1 for gpio in digitalio.created)
+
+
+def test_native_ce0_factory_releases_data_command_when_reset_open_fails() -> None:
+    importer, _, digitalio, _ = fake_hardware_modules()
+    digitalio.failure_at = 1
+
+    with pytest.raises(DisplayError) as caught:
+        create_display_sink(enabled=True, module_importer=importer)
+
+    assert "initialization failed" in str(caught.value)
+    assert "gpio-secret" not in str(caught.value)
+    assert len(digitalio.created) == 1
+    assert digitalio.created[0].deinit_calls == 1
 
 
 class LabelRenderer:
