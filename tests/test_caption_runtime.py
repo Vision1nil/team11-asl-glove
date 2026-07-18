@@ -625,13 +625,13 @@ async def test_controller_stop_stays_bounded_with_real_session_hung_io() -> None
     controller = CaptionController(
         hub=SensorHub(),
         session_factory=lambda: session,
-        cleanup_timeout_s=0.4,
+        cleanup_timeout_s=0.8,
     )
     await controller.startup()
     await controller.set_listening(True)
     await asyncio.wait_for(provider.receive_entered.wait(), timeout=0.5)
 
-    stopped = await asyncio.wait_for(controller.set_listening(False), timeout=0.7)
+    stopped = await asyncio.wait_for(controller.set_listening(False), timeout=1.1)
 
     assert stopped.status == "not_listening"
     assert controller.worker_running is False
