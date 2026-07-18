@@ -73,6 +73,17 @@ def test_static_index_is_served_without_external_redirect() -> None:
     assert "Team 11" in response.text
 
 
+def test_static_caption_page_is_served_without_external_redirect() -> None:
+    app = create_app()
+
+    with TestClient(app) as client:
+        response = client.get("/captions", follow_redirects=False)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert "Speech captions" in response.text
+
+
 def test_websocket_sends_initial_snapshot_then_live_update() -> None:
     hub = SensorHub()
     app = create_app(hub=hub)

@@ -234,4 +234,8 @@ def create_app(
     async def predict_page() -> FileResponse:
         return FileResponse(assets / "predict.html", media_type="text/html")
 
+    @app.get("/captions", response_class=FileResponse)
+    async def captions_page() -> FileResponse:
+        return FileResponse(assets / "captions.html", media_type="text/html")
+
     return app

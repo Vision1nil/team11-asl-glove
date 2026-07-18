@@ -32,6 +32,7 @@ def test_dashboard_contains_required_operational_regions_and_fingers() -> None:
     assert "Generated demo data" in html
     assert 'href="/train"' in html
     assert 'href="/predict"' in html
+    assert 'href="/captions"' in html
 
 
 def test_dashboard_is_offline_first_and_has_no_gradients_or_react() -> None:
@@ -100,6 +101,7 @@ def test_training_dashboard_contains_the_complete_lean_workflow() -> None:
     assert '<option value="C">C</option>' in html
     assert 'href="/train"' in html
     assert 'href="/predict"' in html
+    assert 'href="/captions"' in html
     assert 'aria-live="' in html
 
 
@@ -127,6 +129,7 @@ def test_prediction_dashboard_contains_server_driven_result_workflow() -> None:
     assert "UNCERTAIN" in html
     assert 'href="/train"' in html
     assert 'href="/predict"' in html
+    assert 'href="/captions"' in html
     assert 'aria-live="' in html
 
 
@@ -187,3 +190,91 @@ def test_training_and_prediction_pages_are_offline_accessible_and_responsive() -
     assert ":focus-visible" in css
     assert "@media (max-width:" in css
     assert "prefers-reduced-motion" in css
+
+
+def test_caption_dashboard_has_one_explicit_accessible_control_and_live_regions() -> None:
+    html = read_asset("captions.html")
+
+    assert len(re.findall(r"<button\b", html)) == 1
+    assert re.search(
+        r'<button\b[^>]*id="caption-listening-control"[^>]*aria-pressed="false"',
+        html,
+        flags=re.DOTALL,
+    )
+    for element_id in (
+        "caption-status",
+        "caption-transcript",
+        "caption-finalized",
+        "caption-partial",
+        "caption-api-error",
+        "caption-display-error",
+        "caption-availability",
+        "caption-off-message",
+    ):
+        assert f'id="{element_id}"' in html
+
+    assert re.search(
+        r'id="caption-status"[^>]*aria-live="polite"',
+        html,
+        flags=re.DOTALL,
+    )
+    assert re.search(
+        r'id="caption-transcript"[^>]*aria-live="polite"',
+        html,
+        flags=re.DOTALL,
+    )
+    assert 'href="/captions" aria-current="page"' in html
+    assert "NOT LISTENING" in html
+
+
+def test_every_dashboard_page_links_to_captions() -> None:
+    for name in ("index.html", "train.html", "predict.html", "captions.html"):
+        assert 'href="/captions"' in read_asset(name)
+
+
+def test_caption_javascript_requests_exact_state_but_renders_websocket_state() -> None:
+    javascript = read_asset("captions.js")
+
+    assert 'fetch("/api/captions/listening", {' in javascript
+    assert 'method: "PUT"' in javascript
+    assert "body: JSON.stringify({ enabled })" in javascript
+    assert "new WebSocket(`${protocol}//${window.location.host}/ws`)" in javascript
+    assert "renderCaptionState(state.captions)" in javascript
+    assert javascript.count("renderCaptionState(") == 2
+    assert "renderCaptionState(await" not in javascript
+    assert "renderCaptionState(payload" not in javascript
+    assert 'status === "starting" || status === "stopping"' in javascript
+    assert "requestInFlight" in javascript
+    assert "latestCaptions.enabled" in javascript
+
+
+def test_caption_javascript_clears_off_state_and_explains_unavailability() -> None:
+    javascript = read_asset("captions.js")
+
+    assert "elements.finalized.replaceChildren()" in javascript
+    assert 'elements.partial.textContent = ""' in javascript
+    assert 'elements.offMessage.textContent = "NOT LISTENING"' in javascript
+    assert "Caption listening is unavailable on this R4." in javascript
+    assert "elements.control.disabled" in javascript
+    assert "captions.available" in javascript
+
+
+def test_caption_page_is_offline_first_and_uses_no_browser_audio_or_polling() -> None:
+    combined = "\n".join(
+        read_asset(name)
+        for name in (
+            "captions.html",
+            "captions.js",
+            "styles.css",
+        )
+    )
+
+    assert re.search(r"https?://", combined, flags=re.IGNORECASE) is None
+    assert "@import" not in combined
+    assert "linear-gradient" not in combined
+    assert "radial-gradient" not in combined
+    assert "React" not in combined
+    assert "getUserMedia" not in combined
+    assert "MediaRecorder" not in combined
+    assert "setInterval" not in combined
+    assert re.search(r"\bapi[_-]?key\b", combined, flags=re.IGNORECASE) is None
