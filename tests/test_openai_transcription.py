@@ -129,10 +129,14 @@ class CancellableHangingCloseWebSocket(FakeWebSocket):
         super().__init__()
         self.close_started = asyncio.Event()
         self.close_cancelled = asyncio.Event()
+        self.hang_on_close = True
 
     async def close(self) -> None:
         self.close_calls += 1
         self.close_started.set()
+        if not self.hang_on_close:
+            self.closed = True
+            return
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
@@ -628,6 +632,84 @@ async def test_close_promptly_cancels_a_hanging_connector() -> None:
         await open_task
     assert connector.cancelled.is_set()
     assert session.ready is False
+    assert session._opening_task is None
+    assert session._closing_task is None
+
+
+@pytest.mark.anyio
+async def test_close_is_bounded_when_connector_suppresses_cancellation() -> None:
+    websocket = FakeWebSocket()
+    connector = GatedConnector(websocket, suppress_cancellation=True)
+    session = session_for(connector, close_timeout_s=0.01)
+    open_task = asyncio.create_task(session.open())
+    await asyncio.wait_for(connector.started.wait(), timeout=0.2)
+    close_task = asyncio.create_task(session.close())
+    await asyncio.wait_for(connector.cancelled.wait(), timeout=0.2)
+
+    done, _ = await asyncio.wait({close_task}, timeout=0.05)
+    close_was_bounded = close_task in done
+    opener_remained_tracked = session._opening_task is not None
+    connector.release.set()
+    await asyncio.wait_for(close_task, timeout=0.2)
+    with pytest.raises(ProviderError, match="stopped"):
+        await asyncio.wait_for(open_task, timeout=0.2)
+
+    assert close_was_bounded is True
+    assert opener_remained_tracked is True
+    assert websocket.close_calls == 1
+    assert session._opening_task is None
+    assert session._closing_task is None
+    assert session._websocket is None
+
+
+@pytest.mark.anyio
+async def test_late_failed_socket_is_retained_until_a_new_close_retries_it() -> None:
+    websocket = CancellableHangingCloseWebSocket()
+    connector = GatedConnector(websocket, suppress_cancellation=True)
+    session = session_for(connector, close_timeout_s=0.01)
+    open_task = asyncio.create_task(session.open())
+    await asyncio.wait_for(connector.started.wait(), timeout=0.2)
+    close_task = asyncio.create_task(session.close())
+    await asyncio.wait_for(connector.cancelled.wait(), timeout=0.2)
+
+    done, _ = await asyncio.wait({close_task}, timeout=0.05)
+    close_was_bounded = close_task in done
+    connector.release.set()
+    with pytest.raises(ProviderError, match="stopped"):
+        await asyncio.wait_for(open_task, timeout=0.2)
+    await asyncio.wait_for(close_task, timeout=0.2)
+
+    assert close_was_bounded is True
+    assert websocket.close_calls == 1
+    assert session._websocket is websocket
+    with pytest.raises(ProviderError, match="cleanup"):
+        await session.open()
+
+    websocket.hang_on_close = False
+    await asyncio.wait_for(session.close(), timeout=0.2)
+
+    assert websocket.close_calls == 2
+    assert session._websocket is None
+    assert session._opening_task is None
+    assert session._closing_task is None
+
+
+@pytest.mark.anyio
+async def test_explicit_close_owns_one_configuration_socket_close_attempt() -> None:
+    websocket = CancellableHangingCloseWebSocket()
+    session = session_for(
+        FakeConnector(websocket),
+        close_timeout_s=0.01,
+    )
+    open_task = asyncio.create_task(session.open())
+    await asyncio.wait_for(websocket.sent_event.wait(), timeout=0.2)
+
+    await asyncio.wait_for(session.close(), timeout=0.2)
+
+    with pytest.raises(asyncio.CancelledError):
+        await open_task
+    assert websocket.close_calls == 1
+    assert session._websocket is websocket
     assert session._opening_task is None
     assert session._closing_task is None
 

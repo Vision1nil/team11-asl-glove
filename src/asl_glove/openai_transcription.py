@@ -262,15 +262,18 @@ class OpenAITranscriptionSession:
         self._item_tracking_limit = item_tracking_limit
         self._connector = connector
         self._websocket: _WebSocket | None = None
+        self._retained_websockets: list[_WebSocket] = []
         self._ready = False
         self._commit_indexes: OrderedDict[str, int] = OrderedDict()
         self._next_commit_index = 0
         self._lifecycle_lock = asyncio.Lock()
         self._generation = 0
         self._opening_task: asyncio.Task[None] | None = None
+        self._opening_generation: int | None = None
         self._closing_task: asyncio.Task[None] | None = None
         self._socket_close_websocket: _WebSocket | None = None
         self._socket_close_task: asyncio.Task[None] | None = None
+        self._close_attempts: dict[tuple[int, int], bool | None] = {}
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} ready={self._ready}>"
@@ -301,18 +304,27 @@ class OpenAITranscriptionSession:
                     return
                 closing_task = self._closing_task
                 if closing_task is None:
-                    if self._websocket is not None and self._opening_task is None:
+                    if (
+                        self._websocket is not None or self._retained_websockets
+                    ) and self._opening_task is None:
                         raise ProviderError(
                             "The previous OpenAI socket cleanup has not completed. "
                             "Call close again before reopening."
                         )
                     opening_task = self._opening_task
+                    if opening_task is not None and self._opening_generation != self._generation:
+                        raise ProviderError(
+                            "The previous OpenAI opening operation is still stopping. "
+                            "Wait for its bounded cleanup before reopening."
+                        )
                     if opening_task is None:
+                        self._close_attempts.clear()
                         opening_task = asyncio.create_task(
                             self._open_once(self._generation),
                             name="openai-transcription-open",
                         )
                         self._opening_task = opening_task
+                        self._opening_generation = self._generation
                 else:
                     opening_task = None
 
@@ -325,7 +337,9 @@ class OpenAITranscriptionSession:
                 await asyncio.shield(opening_task)
                 return
             except asyncio.CancelledError:
-                await self.close()
+                current_task = asyncio.current_task()
+                if current_task is not None and current_task.cancelling():
+                    await self.close()
                 raise
 
     async def send(self, action: AudioAction) -> None:
@@ -447,9 +461,11 @@ class OpenAITranscriptionSession:
                 self._ready = False
                 self._commit_indexes.clear()
                 self._next_commit_index = 0
+                self._close_attempts.clear()
                 opening_task = self._opening_task
+                close_generation = self._generation
                 closing_task = asyncio.create_task(
-                    self._close_all(opening_task),
+                    self._close_all(opening_task, close_generation),
                     name="openai-transcription-close",
                 )
                 self._closing_task = closing_task
@@ -516,9 +532,15 @@ class OpenAITranscriptionSession:
             if not cancelled and failure is None:
                 assert websocket is not None
                 async with self._lifecycle_lock:
-                    accepted = generation == self._generation and self._closing_task is None
-                    if accepted:
-                        self._websocket = websocket
+                    can_activate = (
+                        self._websocket is None or self._websocket is websocket
+                    ) and not self._retained_websockets
+                    accepted = (
+                        generation == self._generation
+                        and self._closing_task is None
+                        and can_activate
+                    )
+                    self._retain_websocket_locked(websocket)
                 if not accepted:
                     failure = ProviderError(
                         "The OpenAI transcription session was stopped before it became ready."
@@ -550,11 +572,19 @@ class OpenAITranscriptionSession:
             cancelled = True
 
         if (cancelled or failure is not None) and websocket is not None:
-            await self._close_websocket(websocket)
+            async with self._lifecycle_lock:
+                attempt_generation = self._generation
+                explicit_close_owns_socket = self._closing_task is not None
+                already_attempted = (
+                    self._close_attempts.get((id(websocket), attempt_generation)) is not None
+                )
+            if not explicit_close_owns_socket and not already_attempted:
+                await self._close_websocket(websocket, attempt_generation)
 
         async with self._lifecycle_lock:
             if self._opening_task is current_task:
                 self._opening_task = None
+                self._opening_generation = None
 
         if cancelled:
             raise asyncio.CancelledError
@@ -588,37 +618,82 @@ class OpenAITranscriptionSession:
             raise failure
         return _decode_event(raw_event)
 
-    async def _close_all(self, opening_task: asyncio.Task[None] | None) -> None:
+    async def _close_all(
+        self,
+        opening_task: asyncio.Task[None] | None,
+        close_generation: int,
+    ) -> None:
         current_task = asyncio.current_task()
         try:
             if opening_task is not None and not opening_task.done():
                 opening_task.cancel()
             if opening_task is not None:
-                await asyncio.gather(opening_task, return_exceptions=True)
+                await asyncio.wait(
+                    {opening_task},
+                    timeout=self._close_timeout_s,
+                )
+                if opening_task.done():
+                    await asyncio.gather(opening_task, return_exceptions=True)
 
             async with self._lifecycle_lock:
-                if self._opening_task is opening_task:
+                if (
+                    self._opening_task is opening_task
+                    and opening_task is not None
+                    and opening_task.done()
+                ):
                     self._opening_task = None
-                websocket = self._websocket
-            if websocket is not None:
-                await self._close_websocket(websocket)
+                    self._opening_generation = None
+                websockets = list(self._retained_websockets)
+                if self._websocket is not None:
+                    websockets.insert(0, self._websocket)
+            for websocket in websockets:
+                await self._close_websocket(websocket, close_generation)
         finally:
             async with self._lifecycle_lock:
                 if self._closing_task is current_task:
                     self._closing_task = None
 
-    async def _close_websocket(self, websocket: _WebSocket) -> None:
+    async def _close_websocket(
+        self,
+        websocket: _WebSocket,
+        attempt_generation: int,
+    ) -> bool:
         async with self._lifecycle_lock:
-            stored_socket = self._websocket is websocket
-            if stored_socket:
-                self._ready = False
+            self._retain_websocket_locked(websocket)
+            self._ready = False
+            attempt_key = (id(websocket), attempt_generation)
+            prior_result = self._close_attempts.get(attempt_key)
+            if prior_result is not None:
+                return prior_result
+            self._close_attempts[attempt_key] = None
 
         closed = await self._bounded_socket_close(websocket)
 
-        if closed:
-            async with self._lifecycle_lock:
-                if self._websocket is websocket:
-                    self._websocket = None
+        async with self._lifecycle_lock:
+            self._close_attempts[attempt_key] = closed
+            if closed:
+                self._release_websocket_locked(websocket)
+        return closed
+
+    def _retain_websocket_locked(self, websocket: _WebSocket) -> None:
+        if self._websocket is None:
+            self._websocket = websocket
+            return
+        if self._websocket is websocket:
+            return
+        if not any(retained is websocket for retained in self._retained_websockets):
+            self._retained_websockets.append(websocket)
+
+    def _release_websocket_locked(self, websocket: _WebSocket) -> None:
+        if self._websocket is websocket:
+            if self._retained_websockets:
+                self._websocket = self._retained_websockets.pop(0)
+            else:
+                self._websocket = None
+            return
+        self._retained_websockets = [
+            retained for retained in self._retained_websockets if retained is not websocket
+        ]
 
     async def _bounded_socket_close(self, websocket: _WebSocket) -> bool:
         if (
