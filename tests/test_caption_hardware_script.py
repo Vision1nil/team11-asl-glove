@@ -591,12 +591,17 @@ def test_r4_extra_pins_the_verified_official_blinka_version() -> None:
 def test_guide_installs_official_blinka_in_a_fresh_verified_environment() -> None:
     guide = (ROOT / "docs" / "r4-speech-captions.md").read_text(encoding="utf-8")
     prose = " ".join(guide.split())
+    freshness_guard = "if test -e .venv; then"
+    venv_creation = "python3 -m venv --system-site-packages .venv"
     install = (
         "PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip install "
         "--index-url https://pypi.org/simple -e '.[dev,r4]'"
     )
     gpio_import = "import RPi.GPIO as GPIO"
 
+    assert freshness_guard in guide
+    assert 'echo "FAIL: .venv already exists; use a fresh candidate checkout"' in guide
+    assert guide.index(freshness_guard) < guide.index("exit 1") < guide.index(venv_creation)
     assert install in guide
     assert guide.index(install) < guide.index(gpio_import)
     assert "fresh" in guide

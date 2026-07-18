@@ -104,7 +104,11 @@ checkout with no `.venv`, then create a candidate-only environment with access
 to the Bookworm packages:
 
 ```bash
-test ! -e .venv
+if test -e .venv; then
+  echo "FAIL: .venv already exists; use a fresh candidate checkout"
+  exit 1
+fi
+
 python3 -m venv --system-site-packages .venv
 .venv/bin/python -m pip install --upgrade pip
 PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip install --index-url https://pypi.org/simple -e '.[dev,r4]'
