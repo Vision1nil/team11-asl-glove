@@ -189,7 +189,7 @@ async def test_arecord_uses_exact_shell_free_command_and_preserves_device_argume
                 "1",
                 "--rate",
                 "24000",
-                "--type",
+                "--file-type",
                 "raw",
                 "--period-size",
                 "480",

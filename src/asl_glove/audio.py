@@ -202,7 +202,7 @@ class ArecordMicrophone:
             "1",
             "--rate",
             str(self.sample_rate),
-            "--type",
+            "--file-type",
             "raw",
             "--period-size",
             str(self.frame_samples),
