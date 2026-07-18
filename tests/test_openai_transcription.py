@@ -67,13 +67,88 @@ class FakeConnector:
         return self.websocket
 
 
+class GatedConnector:
+    def __init__(
+        self,
+        websocket: FakeWebSocket | None = None,
+        *,
+        suppress_cancellation: bool = False,
+    ) -> None:
+        self.websocket = websocket
+        self.suppress_cancellation = suppress_cancellation
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls = 0
+
+    async def __call__(self, url: str, **kwargs: Any) -> FakeWebSocket:
+        del url, kwargs
+        self.calls += 1
+        self.started.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            if not self.suppress_cancellation:
+                raise
+            await self.release.wait()
+        assert self.websocket is not None
+        return self.websocket
+
+
+class AbortableHangingCloseWebSocket(FakeWebSocket):
+    class Transport:
+        def __init__(self, release: asyncio.Event) -> None:
+            self.release = release
+            self.abort_calls = 0
+
+        def abort(self) -> None:
+            self.abort_calls += 1
+            self.release.set()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_started = asyncio.Event()
+        self.close_cancelled = asyncio.Event()
+        self.close_release = asyncio.Event()
+        self.transport = self.Transport(self.close_release)
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.close_started.set()
+        try:
+            await self.close_release.wait()
+        except asyncio.CancelledError:
+            self.close_cancelled.set()
+            raise
+        self.closed = True
+
+
+class CancellableHangingCloseWebSocket(FakeWebSocket):
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_started = asyncio.Event()
+        self.close_cancelled = asyncio.Event()
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.close_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.close_cancelled.set()
+            raise
+
+
 def session_for(
-    connector: FakeConnector,
+    connector: Any,
     *,
     api_key: str = API_KEY,
     model: str = "gpt-realtime-whisper",
     delay: str = "low",
     ready_timeout_s: float = 1.0,
+    close_timeout_s: float = 1.0,
+    item_tracking_limit: int = 256,
 ) -> OpenAITranscriptionSession:
     return OpenAITranscriptionSession(
         api_key=api_key,
@@ -81,6 +156,8 @@ def session_for(
         delay=delay,
         connector=connector,
         ready_timeout_s=ready_timeout_s,
+        close_timeout_s=close_timeout_s,
+        item_tracking_limit=item_tracking_limit,
     )
 
 
@@ -230,6 +307,74 @@ async def test_receive_preserves_item_correlation_when_transcripts_arrive_out_of
         item_id="item-a",
         text="first",
         commit_index=0,
+    )
+
+
+@pytest.mark.anyio
+async def test_item_tracking_is_bounded_and_completed_ids_are_released() -> None:
+    websocket = FakeWebSocket()
+    session = session_for(FakeConnector(websocket), item_tracking_limit=8)
+    await open_ready(session, websocket)
+
+    for index in range(240):
+        websocket.feed(
+            {
+                "type": "input_audio_buffer.committed",
+                "item_id": f"item-{index}",
+            }
+        )
+        assert await session.receive() == TranscriptionItemRegistered(
+            item_id=f"item-{index}",
+            commit_index=index,
+        )
+        assert session.tracked_item_count <= 8
+
+    websocket.feed(
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "item-239",
+            "transcript": "latest",
+        }
+    )
+    assert await session.receive() == TranscriptCompleted(
+        item_id="item-239",
+        text="latest",
+        commit_index=239,
+    )
+    assert session.tracked_item_count == 7
+
+    websocket.feed(
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "item-238",
+            "transcript": "   ",
+        }
+    )
+    websocket.feed(
+        {
+            "type": "conversation.item.input_audio_transcription.delta",
+            "item_id": "item-237",
+            "delta": "still tracked",
+        }
+    )
+    assert await session.receive() == TranscriptDelta(
+        item_id="item-237",
+        text="still tracked",
+        commit_index=237,
+    )
+    assert session.tracked_item_count == 6
+
+    websocket.feed(
+        {
+            "type": "conversation.item.input_audio_transcription.delta",
+            "item_id": "item-0",
+            "delta": "evicted",
+        }
+    )
+    assert await session.receive() == TranscriptDelta(
+        item_id="item-0",
+        text="evicted",
+        commit_index=None,
     )
 
 
@@ -424,6 +569,133 @@ async def test_cancelling_receive_closes_the_socket_and_preserves_cancellation()
 
     assert websocket.closed is True
     assert session.ready is False
+
+
+@pytest.mark.anyio
+async def test_cancelled_close_finishes_bounded_abort_cleanup_before_propagating() -> None:
+    websocket = AbortableHangingCloseWebSocket()
+    session = session_for(
+        FakeConnector(websocket),
+        close_timeout_s=0.01,
+    )
+    await open_ready(session, websocket)
+    close_task = asyncio.create_task(session.close())
+    await asyncio.wait_for(websocket.close_started.wait(), timeout=0.2)
+
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(close_task, timeout=0.2)
+
+    assert websocket.transport.abort_calls == 1
+    assert websocket.close_cancelled.is_set()
+    assert session.ready is False
+    assert session._websocket is None
+    assert session._closing_task is None
+
+
+@pytest.mark.anyio
+async def test_close_timeout_retains_handle_when_no_abort_fallback_exists() -> None:
+    websocket = CancellableHangingCloseWebSocket()
+    connector = FakeConnector(websocket)
+    session = session_for(
+        connector,
+        ready_timeout_s=0.01,
+        close_timeout_s=0.01,
+    )
+    await open_ready(session, websocket)
+
+    await asyncio.wait_for(session.close(), timeout=0.2)
+
+    assert websocket.close_calls == 1
+    assert websocket.close_cancelled.is_set()
+    assert session._websocket is websocket
+    assert session._socket_close_task is None
+    with pytest.raises(ProviderError, match="cleanup"):
+        await session.open()
+    assert len(connector.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_close_promptly_cancels_a_hanging_connector() -> None:
+    connector = GatedConnector()
+    session = session_for(connector, close_timeout_s=0.02)
+    open_task = asyncio.create_task(session.open())
+    await asyncio.wait_for(connector.started.wait(), timeout=0.2)
+
+    await asyncio.wait_for(session.close(), timeout=0.2)
+
+    with pytest.raises(asyncio.CancelledError):
+        await open_task
+    assert connector.cancelled.is_set()
+    assert session.ready is False
+    assert session._opening_task is None
+    assert session._closing_task is None
+
+
+@pytest.mark.anyio
+async def test_close_during_session_configuration_closes_the_socket_exactly_once() -> None:
+    websocket = FakeWebSocket()
+    session = session_for(FakeConnector(websocket), close_timeout_s=0.02)
+    open_task = asyncio.create_task(session.open())
+    await asyncio.wait_for(websocket.sent_event.wait(), timeout=0.2)
+
+    await asyncio.wait_for(session.close(), timeout=0.2)
+
+    with pytest.raises(asyncio.CancelledError):
+        await open_task
+    assert websocket.close_calls == 1
+    assert session.ready is False
+    assert session._websocket is None
+    assert session._opening_task is None
+    assert session._closing_task is None
+
+
+@pytest.mark.anyio
+async def test_socket_returned_after_close_race_is_closed_exactly_once() -> None:
+    websocket = FakeWebSocket()
+    connector = GatedConnector(websocket, suppress_cancellation=True)
+    session = session_for(connector, close_timeout_s=0.02)
+    open_task = asyncio.create_task(session.open())
+    await asyncio.wait_for(connector.started.wait(), timeout=0.2)
+    close_task = asyncio.create_task(session.close())
+    await asyncio.wait_for(connector.cancelled.wait(), timeout=0.2)
+
+    connector.release.set()
+    await asyncio.wait_for(close_task, timeout=0.2)
+
+    with pytest.raises(ProviderError, match="stopped"):
+        await open_task
+    assert websocket.close_calls == 1
+    assert session.ready is False
+    assert session._websocket is None
+    assert session._opening_task is None
+    assert session._closing_task is None
+
+
+@pytest.mark.anyio
+async def test_session_can_reopen_cleanly_after_close() -> None:
+    first = FakeWebSocket()
+    second = FakeWebSocket()
+    sockets = iter((first, second))
+    connector_calls = 0
+
+    async def connector(url: str, **kwargs: Any) -> FakeWebSocket:
+        nonlocal connector_calls
+        del url, kwargs
+        connector_calls += 1
+        return next(sockets)
+
+    session = session_for(connector)
+    first.feed({"type": "session.updated"})
+    await session.open()
+    await session.close()
+    second.feed({"type": "session.updated"})
+    await session.open()
+
+    assert connector_calls == 2
+    assert first.close_calls == 1
+    assert second.close_calls == 0
+    assert session.ready is True
 
 
 @pytest.mark.anyio
