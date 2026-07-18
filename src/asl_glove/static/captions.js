@@ -1,6 +1,7 @@
 "use strict";
 
-const REQUEST_TIMEOUT_MS = 8000;
+// Leave margin above the backend's 10-second readiness and 14-second cleanup bounds.
+const REQUEST_TIMEOUT_MS = 18000;
 const WS_CONFIRM_TIMEOUT_MS = 4000;
 const RECONNECT_INITIAL_MS = 400;
 const RECONNECT_MAX_MS = 5000;
@@ -68,6 +69,20 @@ function normalizeCaptions(value) {
     lastError: optionalText(captions.last_error),
     displayError: optionalText(captions.display_error),
   };
+}
+
+function captionPayloadIsValid(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const optionalStringIsValid = (text) => text === null || typeof text === "string";
+  return typeof value.available === "boolean"
+    && typeof value.enabled === "boolean"
+    && CAPTION_STATUSES.has(value.status)
+    && typeof value.message === "string"
+    && typeof value.partial === "string"
+    && Array.isArray(value.finalized)
+    && value.finalized.every((text) => typeof text === "string")
+    && optionalStringIsValid(value.last_error)
+    && optionalStringIsValid(value.display_error);
 }
 
 function arraysEqual(first, second) {
@@ -212,7 +227,7 @@ function renderControl() {
   if (linkLost) {
     setTextIfChanged(elements.status, "R4 LINK LOST");
     setTextIfChanged(elements.control, "Waiting for R4");
-    setAttributeIfChanged(elements.control, "aria-pressed", "false");
+    setAttributeIfChanged(elements.control, "aria-pressed", "mixed");
     setControlDisabled(true);
     setTextIfChanged(
       elements.availability,
@@ -280,11 +295,19 @@ function renderCaptionState(captions) {
   const normalized = normalizeCaptions(captions);
   latestCaptions = normalized;
 
-  if (pendingDesiredState !== null && normalized.enabled === pendingDesiredState) {
+  const terminalStateConfirmed = pendingDesiredState === true
+    ? normalized.enabled && normalized.status === "listening"
+    : pendingDesiredState === false
+      && !normalized.enabled
+      && normalized.status === "not_listening";
+  if (terminalStateConfirmed) {
     pendingDesiredState = null;
     clearConfirmationTimer();
   }
-  if (captionStatesEqual(renderedCaptions, normalized)) return;
+  if (captionStatesEqual(renderedCaptions, normalized)) {
+    renderControl();
+    return;
+  }
 
   renderedCaptions = normalized;
   renderTranscript(normalized);
@@ -448,6 +471,9 @@ function connect() {
     if (socket !== activeSocket) return;
     try {
       const state = objectValue(JSON.parse(event.data));
+      if (!captionPayloadIsValid(state.captions)) {
+        throw new Error("Missing or malformed captions state");
+      }
       const restoredAfterLoss = linkLost;
       hasServerState = true;
       socketConnected = true;
@@ -456,7 +482,9 @@ function connect() {
       setLinkState("live", "R4 dashboard linked", "WEBSOCKET / LIVE");
       renderCaptionState(state.captions);
     } catch (_error) {
+      hasServerState = false;
       setLinkState("attention", "Unreadable R4 update", "WEBSOCKET / INVALID STATE");
+      renderControl();
     }
   });
   activeSocket.addEventListener("close", () => {

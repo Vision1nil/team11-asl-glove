@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import test from "node:test";
 import vm from "node:vm";
 
 const SCRIPT = fs.readFileSync(
@@ -234,6 +235,10 @@ function sendCaptionState(socket, captions, sequence = 1) {
   });
 }
 
+function sendDashboardState(socket, state) {
+  socket.emit("message", { data: JSON.stringify(state) });
+}
+
 async function flushPromises() {
   await Promise.resolve();
   await Promise.resolve();
@@ -319,6 +324,7 @@ async function testDisconnectClearsMirrorUntilFreshSnapshotArrives() {
   assert.equal(environment.elements.status.textContent, "R4 LINK LOST");
   assert.match(environment.elements.availability.textContent, /Dashboard link lost/);
   assert.equal(environment.elements.control.disabled, true);
+  assert.equal(environment.elements.control.getAttribute("aria-pressed"), "mixed");
 
   environment.runTimer(400);
   const secondSocket = environment.sockets[1];
@@ -328,6 +334,136 @@ async function testDisconnectClearsMirrorUntilFreshSnapshotArrives() {
   assert.equal(environment.elements.finalized.children[0].textContent, "restored words");
   assert.equal(environment.elements.offMessage.hidden, true);
   assert.equal(environment.elements.status.textContent, "LISTENING");
+  environment.unload();
+}
+
+async function startRequestAfterIntermediateState(desiredEnabled) {
+  const environment = createEnvironment();
+  const socket = environment.sockets[0];
+  socket.emit("open");
+  const initial = desiredEnabled
+    ? captionState({
+      enabled: false,
+      status: "not_listening",
+      message: "Not listening",
+    })
+    : captionState({ finalized: ["words before stopping"] });
+  const intermediate = desiredEnabled
+    ? captionState({
+      enabled: true,
+      status: "starting",
+      message: "Starting microphone",
+    })
+    : captionState({
+      enabled: false,
+      status: "stopping",
+      message: "Stopping microphone",
+    });
+  const terminal = desiredEnabled
+    ? captionState()
+    : captionState({
+      enabled: false,
+      status: "not_listening",
+      message: "Not listening",
+    });
+  sendCaptionState(socket, initial);
+
+  let resolveFetch;
+  environment.setFetch(() => new Promise((resolve) => {
+    resolveFetch = resolve;
+  }));
+  environment.elements.control.dispatch("click");
+  sendCaptionState(socket, intermediate);
+  resolveFetch({ ok: true, status: 200 });
+  await flushPromises();
+
+  return { environment, socket, terminal };
+}
+
+async function testIntermediateStatesDoNotConfirmOnOrOffWithoutTerminalEcho() {
+  for (const desiredEnabled of [true, false]) {
+    const { environment, socket } = await startRequestAfterIntermediateState(
+      desiredEnabled,
+    );
+    assert.ok(
+      environment.timerDelays().includes(4000),
+      `${desiredEnabled ? "starting" : "stopping"} disarmed terminal watchdog`,
+    );
+    assert.equal(environment.elements.control.disabled, true);
+
+    environment.runTimer(4000);
+    assert.equal(socket.readyState, socket.constructor.CLOSED);
+    assert.equal(environment.elements.offMessage.textContent, "R4 LINK LOST");
+    environment.unload();
+  }
+}
+
+async function testOnlyTerminalStatesDisarmOnAndOffConfirmationWatchdogs() {
+  for (const desiredEnabled of [true, false]) {
+    const { environment, socket, terminal } = await startRequestAfterIntermediateState(
+      desiredEnabled,
+    );
+    assert.ok(environment.timerDelays().includes(4000));
+
+    sendCaptionState(socket, terminal, 2);
+
+    assert.equal(environment.timerDelays().includes(4000), false);
+    assert.equal(socket.readyState, socket.constructor.OPEN);
+    assert.equal(environment.elements.control.disabled, false);
+    assert.equal(
+      environment.elements.control.getAttribute("aria-pressed"),
+      String(desiredEnabled),
+    );
+    environment.unload();
+  }
+}
+
+async function testMissingAndMalformedCaptionSectionsAreUnreadable() {
+  const environment = createEnvironment();
+  const socket = environment.sockets[0];
+  socket.emit("open");
+
+  sendDashboardState(socket, { packet: { sequence: 1 } });
+  assert.equal(environment.elements.linkStatus.textContent, "Unreadable R4 update");
+  assert.equal(environment.elements.control.disabled, true);
+  assert.equal(environment.elements.offMessage.textContent, "NOT LISTENING");
+
+  sendCaptionState(
+    socket,
+    captionState({ finalized: ["authoritative words"] }),
+    2,
+  );
+  const finalizedNode = environment.elements.finalized.children[0];
+  sendDashboardState(socket, {
+    packet: { sequence: 3 },
+    captions: {
+      available: true,
+      enabled: true,
+      status: "listening",
+      message: "Listening",
+      partial: "",
+      finalized: "not-an-array",
+      last_error: null,
+      display_error: null,
+    },
+  });
+
+  assert.equal(environment.elements.linkStatus.textContent, "Unreadable R4 update");
+  assert.equal(environment.elements.finalized.children[0], finalizedNode);
+  assert.equal(
+    environment.elements.finalized.children[0].textContent,
+    "authoritative words",
+  );
+  assert.equal(environment.elements.status.textContent, "LISTENING");
+  assert.equal(environment.elements.control.disabled, true);
+
+  sendCaptionState(
+    socket,
+    captionState({ finalized: ["authoritative words"] }),
+    4,
+  );
+  assert.equal(environment.elements.control.disabled, false);
+  assert.equal(environment.elements.finalized.children[0], finalizedNode);
   environment.unload();
 }
 
@@ -389,7 +525,7 @@ async function testPutTimeoutAbortsAndAlsoReconcilesFromWebSocket() {
   }));
 
   environment.elements.control.dispatch("click");
-  environment.runTimer(8000);
+  environment.runTimer(18000);
   await flushPromises();
   assert.equal(aborted, true);
   assert.equal(firstSocket.readyState, firstSocket.constructor.CLOSED);
@@ -432,7 +568,7 @@ async function testUnloadClearsTimersAndAbortsAnActivePut() {
   }));
 
   environment.elements.control.dispatch("click");
-  assert.ok(environment.timerDelays().includes(8000));
+  assert.ok(environment.timerDelays().includes(18000));
   environment.unload();
   await flushPromises();
 
@@ -445,12 +581,16 @@ const tests = [
   testHighRateSnapshotsDoNotRewriteUnchangedTranscript,
   testMirrorMatchesEveryCaptionLifecycleState,
   testDisconnectClearsMirrorUntilFreshSnapshotArrives,
+  testIntermediateStatesDoNotConfirmOnOrOffWithoutTerminalEcho,
+  testOnlyTerminalStatesDisarmOnAndOffConfirmationWatchdogs,
+  testMissingAndMalformedCaptionSectionsAreUnreadable,
   testMissingWebSocketConfirmationForcesFreshReconciliation,
   testPutTimeoutAbortsAndAlsoReconcilesFromWebSocket,
   testUnloadClearsTimersAndAbortsAnActivePut,
 ];
 
-for (const test of tests) {
-  await test();
-}
-console.log(`${tests.length} caption dashboard DOM tests passed`);
+test("caption dashboard DOM state handling", async (context) => {
+  for (const testCase of tests) {
+    await context.test(testCase.name, testCase);
+  }
+});
