@@ -124,3 +124,22 @@ An explicit `--host 0.0.0.0` bind is reserved for a trusted local network and is
 - [ESP32 firmware setup](firmware/README.md)
 
 Raw sensor recordings, local calibration profiles, generated models, `.env`, and secrets are excluded from Git.
+
+## Legacy dataset migration
+
+The existing A/B/C recordings and trained model artifacts can be indexed into
+the named-dataset registry without rewriting either source. Stop the dashboard,
+make a normal backup, and inspect the discovered counts first:
+
+```bash
+python scripts/migrate_dataset_registry.py \
+  --data-root /home/team11/asl-glove-runtime/recordings \
+  --dataset-root /home/team11/asl-glove-runtime/datasets \
+  --model-root /home/team11/asl-glove-runtime/models \
+  --dry-run
+```
+
+Apply the same inspected mapping explicitly by replacing `--dry-run` with
+`--apply`. The migration holds the shared runtime lock, publishes the
+`legacy-abc` registry atomically, and is safe to rerun after success or an
+interruption. It never migrates automatically when the dashboard starts.
