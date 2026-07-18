@@ -299,3 +299,67 @@ def test_caption_navigation_becomes_a_two_by_two_touch_grid_on_narrow_screens() 
     assert "min-height: 3rem" in narrow_rules
     assert ".workflow-nav a:nth-child(2n)" in narrow_rules
     assert ".workflow-nav a:nth-child(n + 3)" in narrow_rules
+
+
+def test_training_page_exposes_real_dataset_and_saved_model_management() -> None:
+    html = read_asset("train.html")
+    javascript = read_asset("train.js")
+
+    for element_id in (
+        "dataset-selector",
+        "active-dataset-name",
+        "active-dataset-revision",
+        "new-dataset-name",
+        "create-dataset-button",
+        "use-dataset-button",
+        "delete-dataset-button",
+        "saved-models-list",
+        "model-selector",
+        "use-model-button",
+        "delete-model-button",
+        "model-name-input",
+        "rename-model-input",
+        "rename-model-button",
+        "management-message",
+    ):
+        assert f'id="{element_id}"' in html
+
+    for endpoint in (
+        'requestJson("/api/datasets"',
+        'requestJson("/api/models"',
+        'requestJson("/api/datasets/active"',
+        'requestJson("/api/models/active"',
+    ):
+        assert endpoint in javascript
+    assert 'method: "DELETE"' in javascript
+    assert "window.confirm" not in javascript
+    assert "confirmation_display_name" in javascript
+    assert "confirmation_model_id" in javascript
+    assert "requestJson(`/api/models/${encodeURIComponent(model.model_id)}/name`" in javascript
+    assert "display_name" in javascript
+    assert (
+        '<div class="model-training-controls">\n'
+        '            <label for="model-name-input">Model name (optional)</label>'
+    ) in html
+    assert (
+        '<div class="model-training-controls">\n'
+        '            <p class="field-kicker" id="session-title">'
+    ) not in html
+
+
+def test_prediction_page_can_explicitly_switch_saved_models() -> None:
+    html = read_asset("predict.html")
+    javascript = read_asset("predict.js")
+
+    for element_id in (
+        "prediction-model-selector",
+        "prediction-use-model-button",
+        "prediction-refresh-models-button",
+        "prediction-model-management-message",
+    ):
+        assert f'id="{element_id}"' in html
+
+    assert 'requestJson("/api/models"' in javascript
+    assert 'requestJson("/api/models/active"' in javascript
+    assert "model_id" in javascript
+    assert "display_name" in javascript

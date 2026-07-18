@@ -550,8 +550,8 @@ def test_blank_key_application_returns_safe_structured_configuration_error(
         env_path=tmp_path / ".env",
         demo=True,
         environ={
-            "DATA_ROOT": "/tmp/asl-glove-test/recordings",
-            "MODEL_ROOT": "/tmp/asl-glove-test/models",
+            "DATA_ROOT": str(tmp_path / "recordings"),
+            "MODEL_ROOT": str(tmp_path / "models"),
             "CAPTION_SERVICE_ENABLED": "true",
             "OPENAI_API_KEY": "",
         },

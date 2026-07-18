@@ -163,6 +163,7 @@ class Settings:
     """Validated process settings shared by commands and the web service."""
 
     data_root: Path
+    dataset_root: Path
     model_root: Path
     sensor_source: str = "serial"
     serial_port: str | None = None
@@ -199,6 +200,14 @@ class Settings:
         web_port = _positive_int("WEB_PORT", values.get("WEB_PORT"), 8000)
         if web_port > 65535:
             raise SettingsError("WEB_PORT must be between 1 and 65535")
+
+        data_root = _required_absolute_path("DATA_ROOT", values.get("DATA_ROOT"))
+        raw_dataset_root = _text(values.get("DATASET_ROOT"))
+        dataset_root = (
+            _required_absolute_path("DATASET_ROOT", raw_dataset_root)
+            if raw_dataset_root
+            else data_root.parent / "datasets"
+        )
 
         caption_delay = _text(values.get("CAPTION_DELAY")) or "low"
         if caption_delay not in CAPTION_DELAYS:
@@ -250,7 +259,8 @@ class Settings:
             raise SettingsError(f"LCD_ROTATION must be one of: {choices}")
 
         return cls(
-            data_root=_required_absolute_path("DATA_ROOT", values.get("DATA_ROOT")),
+            data_root=data_root,
+            dataset_root=dataset_root,
             model_root=_required_absolute_path("MODEL_ROOT", values.get("MODEL_ROOT")),
             sensor_source=source,
             serial_port=_text(values.get("SERIAL_PORT")) or None,

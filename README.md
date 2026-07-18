@@ -10,7 +10,7 @@ The ESP32 samples five flex-sensor voltage dividers and emits versioned newline-
 
 ## Current status
 
-The R4 has been reimaged with 64-bit Debian 12 and is reachable through Raspberry Pi Connect and key-based SSH. Commit `ce6d8f8` is deployed at `/home/team11/asl-glove`; its clean Python 3.11 virtual environment passes all 294 tests on the R4. The root, training, prediction, and status routes pass both explicit-demo and real-serial smoke checks through a loopback SSH tunnel.
+The R4 has been reimaged with 64-bit Debian 12 and is reachable through Raspberry Pi Connect and key-based SSH. The root, training, prediction, and status routes run from one loopback-only FastAPI service and are reached from the Mac through an SSH tunnel. The release gate runs the full Python suite, Ruff, formatting, static dashboard contracts, and a rendered narrow-viewport check before deployment.
 
 The connected controller is hardware-identified as an Adafruit Feather ESP32-S3 2MB PSRAM at the stable path `/dev/serial/by-id/usb-Adafruit_Feather_ESP32-S3_70:04:1d:ce:00:1c-if00`. The R4 has checksum-verified Arduino CLI 1.5.1 and Espressif core 3.3.10 installed, and the production sketch compiles for the exact `esp32:esp32:adafruit_feather_esp32s3` target.
 
@@ -40,23 +40,75 @@ The current R4 layout is:
 ```text
 /home/team11/asl-glove                    deployed source and virtual environment
 /home/team11/asl-glove-runtime/recordings immutable raw recordings
+/home/team11/asl-glove-runtime/datasets   named dataset registry and revisions
 /home/team11/asl-glove-runtime/models     generated model artifacts
 ```
 
-Run the configured real serial path on the R4:
+The repository includes a user-level systemd unit and installer for stable dashboard
+startup. The checked-in user service is not installed or started automatically. After
+this change is merged into the canonical R4 checkout, preview and perform the
+installation deliberately:
+
+```bash
+cd /home/team11/asl-glove
+scripts/install_dashboard_service.sh --dry-run
+scripts/install_dashboard_service.sh
+```
+
+The installer validates the `team11` user, canonical repository, and virtual
+environment; installs only under `${HOME}/.config/systemd/user`; and leaves local
+configuration untouched. Inspect the resulting user service with:
+
+```bash
+systemctl --user status asl-glove-dashboard.service --no-pager
+journalctl --user-unit asl-glove-dashboard.service --follow
+```
+
+Until that installer is deliberately run, the current manual command for the
+configured real serial path remains:
 
 ```bash
 cd /home/team11/asl-glove
 .venv/bin/python scripts/run_dashboard.py
 ```
 
-From the Mac, keep the server loopback-only and open a tunnel:
+From the Mac, keep the server loopback-only and follow the
+[Mac dashboard connection](docs/mac-dashboard-connection.md) guide to verify
+the stable `team11.local` host identity and install the checked-in tunnel
+helper after merge. The helper is not installed automatically. Once installed:
 
 ```bash
-ssh -L 8000:127.0.0.1:8000 team11@R4_IP_ADDRESS
+asl-glove-site start
+asl-glove-site start --no-open
+asl-glove-site status
+asl-glove-site stop
 ```
 
-Then open <http://127.0.0.1:8000/train> or <http://127.0.0.1:8000/predict>.
+Then use <http://127.0.0.1:8000/train> or
+<http://127.0.0.1:8000/predict>.
+
+## Dataset and model workflow
+
+The Train page owns the complete local workflow:
+
+1. Select an existing dataset and choose **Use dataset**, or enter a name and create a fresh one.
+2. Create a new session after every dataset switch.
+3. Record A, B, and C examples. Each completed capture is appended to one immutable revision of the active dataset.
+4. Train when every label has at least five clean recordings.
+5. Select a saved model and choose **Use model**. Merely changing a selector never activates anything.
+
+The Predict page has the same explicit saved-model selector. A model stays bound to the exact historical dataset revision it trained on, so starting a fresh training dataset does not make an older valid model stale.
+
+Deletion is permanent and local to the R4:
+
+- model deletion requires typing the exact model ID;
+- dataset deletion requires typing the exact display name;
+- deleting a dataset also removes every recording it has ever owned and its dependent models;
+- deleting the active dataset activates one fresh empty replacement;
+- deleting the active model leaves prediction disabled until another saved model is activated.
+
+Raw recordings and generated models remain outside Git. Back up
+`/home/team11/asl-glove-runtime` before a live migration or a destructive cleanup.
 
 ## Run the dashboard on the Mac
 
@@ -74,11 +126,9 @@ For the real path, set `SERIAL_PORT` in the ignored `.env` file to the ESP32 dev
 .venv/bin/python scripts/run_dashboard.py
 ```
 
-The default bind is loopback-only. After transfer to the R4, normal remote access will use an SSH tunnel from the Mac:
-
-```bash
-ssh -L 8000:127.0.0.1:8000 team11@R4_IP_ADDRESS
-```
+The default bind is loopback-only. After transfer to the R4, use the verified
+`asl-r4` host alias and controlled tunnel documented in the
+[Mac dashboard connection](docs/mac-dashboard-connection.md) guide.
 
 An explicit `--host 0.0.0.0` bind is reserved for a trusted local network and is not the default.
 
@@ -114,3 +164,22 @@ rollback, and the real-hardware acceptance checklist.
 - [ESP32 firmware setup](firmware/README.md)
 
 Raw sensor recordings, local calibration profiles, generated models, `.env`, and secrets are excluded from Git.
+
+## Legacy dataset migration
+
+The existing A/B/C recordings and trained model artifacts can be indexed into
+the named-dataset registry without rewriting either source. Stop the dashboard,
+make a normal backup, and inspect the discovered counts first:
+
+```bash
+python scripts/migrate_dataset_registry.py \
+  --data-root /home/team11/asl-glove-runtime/recordings \
+  --dataset-root /home/team11/asl-glove-runtime/datasets \
+  --model-root /home/team11/asl-glove-runtime/models \
+  --dry-run
+```
+
+Apply the same inspected mapping explicitly by replacing `--dry-run` with
+`--apply`. The migration holds the shared runtime lock, publishes the
+`legacy-abc` registry atomically, and is safe to rerun after success or an
+interruption. It never migrates automatically when the dashboard starts.

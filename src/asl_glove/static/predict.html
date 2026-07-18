@@ -78,6 +78,25 @@
           <p class="section-index">ACTIVE MODEL</p>
           <h2 id="prediction-model-status">No model trained</h2>
           <p id="prediction-model-detail" class="panel-detail">Train A, B, and C before predicting.</p>
+          <div class="prediction-model-picker">
+            <label for="prediction-model-selector">Saved models</label>
+            <select id="prediction-model-selector"></select>
+            <div class="management-actions">
+              <button class="button-secondary" type="button" id="prediction-use-model-button">
+                Use model
+              </button>
+              <button class="button-secondary" type="button" id="prediction-refresh-models-button">
+                Refresh
+              </button>
+            </div>
+            <p
+              id="prediction-model-management-message"
+              class="panel-detail"
+              aria-live="polite"
+            >
+              Loading saved models
+            </p>
+          </div>
         </section>
 
         <section class="rail-panel confidence-panel">

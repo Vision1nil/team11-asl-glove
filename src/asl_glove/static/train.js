@@ -24,6 +24,7 @@ const elements = {
   datasetReadiness: document.querySelector("#dataset-readiness"),
   sensorReadiness: document.querySelector("#sensor-readiness"),
   trainModel: document.querySelector("#train-model-button"),
+  modelName: document.querySelector("#model-name-input"),
   modelStatus: document.querySelector("#model-status"),
   modelAccuracy: document.querySelector("#model-accuracy"),
   modelMacroF1: document.querySelector("#model-macro-f1"),
@@ -31,11 +32,37 @@ const elements = {
   lastOperation: document.querySelector("#last-operation"),
   operationError: document.querySelector("#operation-error"),
   linkStatus: document.querySelector("#train-link-status"),
+  datasetSelector: document.querySelector("#dataset-selector"),
+  activeDatasetName: document.querySelector("#active-dataset-name"),
+  activeDatasetRevision: document.querySelector("#active-dataset-revision"),
+  newDatasetName: document.querySelector("#new-dataset-name"),
+  createDataset: document.querySelector("#create-dataset-button"),
+  useDataset: document.querySelector("#use-dataset-button"),
+  deleteDataset: document.querySelector("#delete-dataset-button"),
+  modelSelector: document.querySelector("#model-selector"),
+  activeModelName: document.querySelector("#active-model-name"),
+  useModel: document.querySelector("#use-model-button"),
+  renameModelInput: document.querySelector("#rename-model-input"),
+  renameModel: document.querySelector("#rename-model-button"),
+  deleteModel: document.querySelector("#delete-model-button"),
+  savedModelsList: document.querySelector("#saved-models-list"),
+  managementMessage: document.querySelector("#management-message"),
+  confirmation: document.querySelector("#delete-confirmation"),
+  confirmationTitle: document.querySelector("#delete-confirmation-title"),
+  confirmationCopy: document.querySelector("#delete-confirmation-copy"),
+  confirmationLabel: document.querySelector("#delete-confirmation-label"),
+  confirmationInput: document.querySelector("#delete-confirmation-input"),
+  confirmDelete: document.querySelector("#confirm-delete-button"),
+  cancelDelete: document.querySelector("#cancel-delete-button"),
 };
 
 let latestState = {};
 let currentSessionId = null;
 let requestPending = false;
+let datasets = [];
+let models = [];
+let pendingDeletion = null;
+let lastWorkflowStatus = null;
 
 function setError(message = "") {
   elements.operationError.hidden = !message;
@@ -168,6 +195,217 @@ function render(state) {
   elements.label.disabled = busy;
   elements.record.disabled = busy || !source.live || !currentSessionId;
   elements.trainModel.disabled = busy || !dataset.ready;
+  renderManagement(busy);
+
+  if (lastWorkflowStatus === "running" && workflow.status === "success") {
+    loadManagement();
+  }
+  lastWorkflowStatus = workflow.status;
+}
+
+function selectedDataset() {
+  return datasets.find((item) => item.dataset_id === elements.datasetSelector.value) || null;
+}
+
+function selectedModel() {
+  return models.find((item) => item.model_id === elements.modelSelector.value) || null;
+}
+
+function replaceOptions(select, items, valueKey, labelFor, preferredValue) {
+  const previous = preferredValue || select.value;
+  select.replaceChildren(
+    ...items.map((item) => {
+      const option = document.createElement("option");
+      option.value = item[valueKey];
+      option.textContent = labelFor(item);
+      return option;
+    }),
+  );
+  if (items.some((item) => item[valueKey] === previous)) select.value = previous;
+}
+
+function renderManagement(busy = requestPending) {
+  const activeDataset = datasets.find((item) => item.active) || null;
+  const activeModel = models.find((item) => item.active) || null;
+  const dataset = selectedDataset();
+  const model = selectedModel();
+
+  text(elements.activeDatasetName, activeDataset?.display_name, "No active dataset");
+  text(elements.activeDatasetRevision, activeDataset?.revision_id, "—");
+  text(elements.activeModelName, activeModel?.display_name, "No active model");
+  elements.datasetSelector.disabled = busy || datasets.length === 0;
+  elements.modelSelector.disabled = busy || models.length === 0;
+  elements.createDataset.disabled = busy || !elements.newDatasetName.value.trim();
+  elements.useDataset.disabled = busy || !dataset || dataset.active;
+  elements.deleteDataset.disabled = busy || !dataset;
+  elements.useModel.disabled = busy || !model || model.active || !model.activation_allowed;
+  elements.renameModel.disabled =
+    busy ||
+    !model ||
+    !elements.renameModelInput.value.trim() ||
+    elements.renameModelInput.value.trim() === model.display_name;
+  elements.deleteModel.disabled = busy || !model;
+  text(
+    elements.savedModelsList,
+    model
+      ? `${model.display_name || model.model_id} · ${model.model_id} · ${model.status} · ${model.dataset_id || "unknown dataset"} · ${model.counts ? Object.values(model.counts).reduce((sum, value) => sum + value, 0) : "?"} recordings`
+      : "No saved models found.",
+  );
+}
+
+async function loadManagement() {
+  try {
+    const [datasetCatalog, modelCatalog] = await Promise.all([
+      requestJson("/api/datasets"),
+      requestJson("/api/models"),
+    ]);
+    datasets = Array.isArray(datasetCatalog.datasets) ? datasetCatalog.datasets : [];
+    models = Array.isArray(modelCatalog.models) ? modelCatalog.models : [];
+    replaceOptions(
+      elements.datasetSelector,
+      datasets,
+      "dataset_id",
+      (item) => `${item.display_name} · ${item.total} recordings${item.active ? " · ACTIVE" : ""}`,
+      datasetCatalog.active_dataset_id,
+    );
+    replaceOptions(
+      elements.modelSelector,
+      models,
+      "model_id",
+      (item) => `${item.display_name || item.model_id} · ${item.model_id}${item.active ? " · ACTIVE" : ""}`,
+      modelCatalog.active_model_id,
+    );
+    const selected = selectedModel();
+    elements.renameModelInput.value = selected?.display_name || selected?.model_id || "";
+    text(elements.managementMessage, `${datasets.length} datasets · ${models.length} saved models`);
+    renderManagement();
+  } catch (error) {
+    text(elements.managementMessage, error.message || "Management catalogs could not load");
+  }
+}
+
+async function createDataset() {
+  const displayName = elements.newDatasetName.value.trim();
+  if (!displayName) return;
+  setRequestPending(true, "Creating and activating a fresh dataset…");
+  try {
+    await requestJson("/api/datasets", {
+      method: "POST",
+      body: { display_name: displayName },
+    });
+    currentSessionId = null;
+    elements.newDatasetName.value = "";
+    await loadManagement();
+    text(elements.managementMessage, "Fresh dataset is active. Create a new session.");
+  } catch (error) {
+    setError(error.message || "The dataset could not be created.");
+  } finally {
+    setRequestPending(false);
+  }
+}
+
+async function useDataset() {
+  const dataset = selectedDataset();
+  if (!dataset) return;
+  setRequestPending(true, `Activating ${dataset.display_name}…`);
+  try {
+    await requestJson("/api/datasets/active", {
+      method: "PUT",
+      body: { dataset_id: dataset.dataset_id },
+    });
+    currentSessionId = null;
+    await loadManagement();
+    text(elements.managementMessage, "Dataset activated. Create a new session.");
+  } catch (error) {
+    setError(error.message || "The dataset could not be activated.");
+  } finally {
+    setRequestPending(false);
+  }
+}
+
+async function useModel() {
+  const model = selectedModel();
+  if (!model) return;
+  setRequestPending(true, `Validating and activating ${model.model_id}…`);
+  try {
+    await requestJson("/api/models/active", {
+      method: "PUT",
+      body: { model_id: model.model_id },
+    });
+    await loadManagement();
+    text(elements.managementMessage, "Saved model is active for prediction.");
+  } catch (error) {
+    setError(error.message || "The saved model could not be activated.");
+  } finally {
+    setRequestPending(false);
+  }
+}
+
+async function renameModel() {
+  const model = selectedModel();
+  const displayName = elements.renameModelInput.value.trim();
+  if (!model || !displayName) return;
+  setRequestPending(true, `Saving the name “${displayName}”…`);
+  try {
+    await requestJson(`/api/models/${encodeURIComponent(model.model_id)}/name`, {
+      method: "PUT",
+      body: { display_name: displayName },
+    });
+    await loadManagement();
+    text(elements.managementMessage, `Model renamed to “${displayName}”.`);
+  } catch (error) {
+    setError(error.message || "The model name could not be saved.");
+  } finally {
+    setRequestPending(false);
+  }
+}
+
+function openDeletion(kind) {
+  const item = kind === "dataset" ? selectedDataset() : selectedModel();
+  if (!item) return;
+  const expected = kind === "dataset" ? item.display_name : item.model_id;
+  pendingDeletion = { kind, id: item[`${kind}_id`], expected };
+  text(elements.confirmationTitle, `Delete ${kind} permanently`);
+  text(
+    elements.confirmationCopy,
+    kind === "dataset"
+      ? `This removes every recording owned by “${item.display_name}” and its dependent models.`
+      : `This removes saved model ${item.model_id}.`,
+  );
+  text(elements.confirmationLabel, `Type “${expected}” to continue`);
+  elements.confirmationInput.value = "";
+  elements.confirmDelete.disabled = true;
+  elements.confirmation.hidden = false;
+  elements.confirmationInput.focus();
+}
+
+function closeDeletion() {
+  pendingDeletion = null;
+  elements.confirmation.hidden = true;
+  elements.confirmationInput.value = "";
+}
+
+async function confirmDeletion() {
+  if (!pendingDeletion || elements.confirmationInput.value !== pendingDeletion.expected) return;
+  const { kind, id, expected } = pendingDeletion;
+  setRequestPending(true, `Deleting ${kind}…`);
+  try {
+    await requestJson(`/api/${kind}s/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      body:
+        kind === "dataset"
+          ? { confirmation_display_name: expected }
+          : { confirmation_model_id: expected },
+    });
+    closeDeletion();
+    currentSessionId = kind === "dataset" ? null : currentSessionId;
+    await loadManagement();
+    text(elements.managementMessage, `${kind === "dataset" ? "Dataset" : "Model"} deleted.`);
+  } catch (error) {
+    setError(error.message || `The ${kind} could not be deleted.`);
+  } finally {
+    setRequestPending(false);
+  }
 }
 
 async function createSession() {
@@ -208,7 +446,11 @@ async function trainModel() {
   setError();
   setRequestPending(true, "Starting model training…");
   try {
-    const result = await requestJson("/api/model/train", { method: "POST" });
+    const displayName = elements.modelName.value.trim();
+    const result = await requestJson("/api/model/train", {
+      method: "POST",
+      body: { display_name: displayName || null },
+    });
     text(elements.lastOperation, `Training accepted · ${result.operation_id || "operation queued"}`);
   } catch (error) {
     setError(error.message || "Model training could not start. Check the dataset and try again.");
@@ -221,6 +463,29 @@ async function trainModel() {
 elements.createSession.addEventListener("click", createSession);
 elements.record.addEventListener("click", recordGesture);
 elements.trainModel.addEventListener("click", trainModel);
+elements.newDatasetName.addEventListener("input", () => renderManagement());
+elements.datasetSelector.addEventListener("change", () => renderManagement());
+elements.modelSelector.addEventListener("change", () => {
+  const model = selectedModel();
+  elements.renameModelInput.value = model?.display_name || model?.model_id || "";
+  renderManagement();
+});
+elements.renameModelInput.addEventListener("input", () => renderManagement());
+elements.createDataset.addEventListener("click", createDataset);
+elements.useDataset.addEventListener("click", useDataset);
+elements.useModel.addEventListener("click", useModel);
+elements.renameModel.addEventListener("click", renameModel);
+elements.deleteDataset.addEventListener("click", () => openDeletion("dataset"));
+elements.deleteModel.addEventListener("click", () => openDeletion("model"));
+elements.cancelDelete.addEventListener("click", closeDeletion);
+elements.confirmationInput.addEventListener("input", () => {
+  elements.confirmDelete.disabled =
+    !pendingDeletion || elements.confirmationInput.value !== pendingDeletion.expected;
+});
+elements.confirmDelete.addEventListener("click", confirmDeletion);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !elements.confirmation.hidden) closeDeletion();
+});
 
 dashboard.subscribe(render, ({ link, message }) => {
   text(elements.linkStatus, message);
@@ -228,3 +493,4 @@ dashboard.subscribe(render, ({ link, message }) => {
 });
 render({});
 dashboard.connect();
+loadManagement();

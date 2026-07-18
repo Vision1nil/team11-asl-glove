@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -24,7 +25,11 @@ import sklearn
 from sklearn.ensemble import RandomForestClassifier
 
 from asl_glove.calibration import CalibrationProfile
-from asl_glove.dataset import DatasetCatalog
+from asl_glove.dataset import DatasetCatalog, scan_recording_ids
+from asl_glove.dataset_registry import (
+    DatasetRegistryError,
+    resolve_dataset_revision,
+)
 from asl_glove.features import FEATURE_NAMES, FEATURE_SCHEMA_VERSION
 from asl_glove.filesystem import atomic_publish_directory
 from asl_glove.lean import ALLOWED_LABELS
@@ -42,6 +47,8 @@ from asl_glove.modeling import (
 from asl_glove.recordings import RECORDING_ID_PATTERN
 
 MODEL_ARTIFACT_SCHEMA_VERSION = 1
+MODEL_DISPLAY_SCHEMA_VERSION = 1
+MODEL_DISPLAY_NAME_MAX_LENGTH = 80
 MODEL_TYPE = "sklearn.ensemble.RandomForestClassifier"
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
@@ -128,6 +135,28 @@ class ModelStatus:
     metrics: EvaluationMetrics | None
 
 
+@dataclass(frozen=True, slots=True)
+class ModelCatalogEntry:
+    model_id: str
+    display_name: str
+    created_at: str | None
+    active: bool
+    status: str
+    code: str
+    message: str
+    activation_allowed: bool
+    dataset_id: str | None
+    dataset_revision_id: str | None
+    dataset_counts: tuple[int, int, int] | None
+    recording_ids: tuple[str, ...] | None
+    metrics: EvaluationMetrics | None
+
+
+@dataclass(frozen=True, slots=True)
+class ModelCatalog:
+    models: tuple[ModelCatalogEntry, ...]
+
+
 def _runtime_contract() -> RuntimeContract:
     return RuntimeContract(
         python=f"{sys.version_info.major}.{sys.version_info.minor}",
@@ -141,6 +170,14 @@ def _sha256(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _valid_sha256(value: object) -> bool:
     return isinstance(value, str) and SHA256_PATTERN.fullmatch(value) is not None
 
@@ -152,6 +189,25 @@ def _validate_model_id(model_id: object) -> str:
             "model_id must use 1-64 letters, numbers, underscores, or hyphens",
         )
     return model_id
+
+
+def validate_model_display_name(display_name: object) -> str:
+    if not isinstance(display_name, str):
+        raise ModelArtifactError("invalid_model_name", "Model name must be text")
+    normalized = display_name.strip()
+    if not normalized:
+        raise ModelArtifactError("invalid_model_name", "Model name cannot be blank")
+    if len(normalized) > MODEL_DISPLAY_NAME_MAX_LENGTH:
+        raise ModelArtifactError(
+            "invalid_model_name",
+            f"Model name must be {MODEL_DISPLAY_NAME_MAX_LENGTH} characters or fewer",
+        )
+    if any(ord(character) < 32 or ord(character) == 127 for character in normalized):
+        raise ModelArtifactError(
+            "invalid_model_name",
+            "Model name cannot contain control characters",
+        )
+    return normalized
 
 
 def _reject_unsafe_root_components(path: Path) -> None:
@@ -383,6 +439,84 @@ def _manifest_payload(manifest: ModelManifest) -> dict[str, object]:
 
 def _json_bytes(payload: dict[str, object]) -> bytes:
     return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
+
+
+def _model_display_payload(model_id: str, display_name: str) -> dict[str, object]:
+    return {
+        "model_display_schema_version": MODEL_DISPLAY_SCHEMA_VERSION,
+        "model_id": model_id,
+        "display_name": display_name,
+    }
+
+
+def read_model_display_name(model_path: Path) -> str:
+    safe_id = _validate_model_id(model_path.name)
+    display_path = model_path / "display.json"
+    if not display_path.exists() and not display_path.is_symlink():
+        return safe_id
+    payload = _json_object(_read_regular_file(display_path, "display.json"), "display.json")
+    _exact_keys(
+        payload,
+        {"model_display_schema_version", "model_id", "display_name"},
+        "display.json",
+    )
+    if payload["model_display_schema_version"] != MODEL_DISPLAY_SCHEMA_VERSION:
+        raise ModelArtifactError(
+            "model_incompatible",
+            "display.json uses an unsupported schema version",
+        )
+    if payload["model_id"] != safe_id:
+        raise ModelArtifactError(
+            "model_incompatible",
+            "display.json model_id does not match its directory",
+        )
+    try:
+        return validate_model_display_name(payload["display_name"])
+    except ModelArtifactError as exc:
+        raise ModelArtifactError("model_incompatible", str(exc)) from exc
+
+
+def _atomic_write_file(directory: Path, filename: str, value: bytes) -> None:
+    destination = directory / filename
+    if destination.is_symlink():
+        raise ModelArtifactError("model_incompatible", f"{filename} cannot be a symlink")
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{filename}-",
+        suffix=".tmp",
+        dir=directory,
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            descriptor = -1
+            handle.write(value)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
+        _fsync_directory(directory)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        temporary.unlink(missing_ok=True)
+
+
+def set_model_display_name(
+    root: str | Path,
+    model_id: str,
+    display_name: object,
+) -> str:
+    root_path = _model_root(root, create=False)
+    safe_id = _validate_model_id(model_id)
+    normalized = validate_model_display_name(display_name)
+    directory = root_path / safe_id
+    if directory.is_symlink() or not directory.is_dir():
+        raise ModelArtifactError("model_missing", f"Unknown model: {safe_id}")
+    _atomic_write_file(
+        directory,
+        "display.json",
+        _json_bytes(_model_display_payload(safe_id, normalized)),
+    )
+    return normalized
 
 
 def _parse_manifest(
@@ -664,6 +798,240 @@ def inspect_current_model(
     )
 
 
+def _active_model_id(root: Path, profile: CalibrationProfile) -> str | None:
+    try:
+        return _read_current_manifest(root, profile).model_id
+    except ModelArtifactError as exc:
+        if exc.code == "model_missing":
+            return None
+        raise
+
+
+def inspect_model(
+    root: str | Path,
+    model_id: str,
+    dataset_root: Path,
+    data_root: Path,
+    profile: CalibrationProfile,
+    *,
+    active_model_id: str | None = None,
+) -> ModelCatalogEntry:
+    root_path = _model_root(root, create=False)
+    safe_id = _validate_model_id(model_id)
+    directory = root_path / safe_id
+    if directory.is_symlink() or not directory.is_dir():
+        raise ModelArtifactError("model_missing", f"Unknown model: {safe_id}")
+    active = safe_id == active_model_id
+    display_name = safe_id
+    try:
+        children = {child.name for child in directory.iterdir()}
+        required_children = {"manifest.json", "model.joblib"}
+        if not required_children.issubset(children) or not children.issubset(
+            required_children | {"display.json"}
+        ):
+            raise ModelArtifactError(
+                "model_incompatible",
+                "Model directory has unexpected or missing files",
+            )
+        display_name = read_model_display_name(directory)
+        manifest_bytes = _read_regular_file(directory / "manifest.json", "manifest.json")
+        manifest = _parse_manifest(
+            manifest_bytes,
+            safe_id,
+            profile.calibration_id,
+        )
+        revision = resolve_dataset_revision(
+            dataset_root,
+            manifest.dataset_recording_ids,
+            manifest.dataset_fingerprint,
+        )
+        catalog = scan_recording_ids(
+            data_root,
+            revision.revision.recording_ids,
+            profile,
+        )
+        _validate_dataset(manifest, catalog)
+        _read_model_bytes(root_path, manifest)
+    except (OSError, ModelArtifactError, DatasetRegistryError) as exc:
+        code = getattr(exc, "code", "model_incompatible")
+        return ModelCatalogEntry(
+            model_id=safe_id,
+            display_name=display_name,
+            created_at=None,
+            active=active,
+            status="incompatible",
+            code=str(code),
+            message=str(exc),
+            activation_allowed=False,
+            dataset_id=None,
+            dataset_revision_id=None,
+            dataset_counts=None,
+            recording_ids=None,
+            metrics=None,
+        )
+    return ModelCatalogEntry(
+        model_id=safe_id,
+        display_name=display_name,
+        created_at=manifest.created_at,
+        active=active,
+        status="ready",
+        code="model_ready",
+        message="Model is ready for prediction",
+        activation_allowed=True,
+        dataset_id=revision.metadata.dataset_id,
+        dataset_revision_id=revision.revision.revision_id,
+        dataset_counts=manifest.dataset_counts,
+        recording_ids=manifest.dataset_recording_ids,
+        metrics=manifest.metrics,
+    )
+
+
+def list_models(
+    root: str | Path,
+    dataset_root: Path,
+    data_root: Path,
+    profile: CalibrationProfile,
+) -> ModelCatalog:
+    root_path = _model_root(root, create=False)
+    if not root_path.exists():
+        return ModelCatalog(models=())
+    try:
+        active_id = _active_model_id(root_path, profile)
+    except ModelArtifactError:
+        active_id = None
+    models: list[ModelCatalogEntry] = []
+    for path in sorted(root_path.iterdir(), key=lambda item: item.name):
+        if path.name == "current.json" or path.name.startswith("."):
+            continue
+        if path.is_symlink() or not path.is_dir():
+            continue
+        try:
+            models.append(
+                inspect_model(
+                    root_path,
+                    path.name,
+                    dataset_root,
+                    data_root,
+                    profile,
+                    active_model_id=active_id,
+                )
+            )
+        except ModelArtifactError:
+            continue
+    return ModelCatalog(
+        models=tuple(
+            sorted(
+                models,
+                key=lambda item: (item.created_at or "", item.model_id),
+                reverse=True,
+            )
+        )
+    )
+
+
+def load_current_registry_model(
+    root: str | Path,
+    dataset_root: Path,
+    data_root: Path,
+    profile: CalibrationProfile,
+) -> LoadedModel:
+    root_path = _model_root(root, create=False)
+    manifest = _read_current_manifest(root_path, profile)
+    try:
+        revision = resolve_dataset_revision(
+            dataset_root,
+            manifest.dataset_recording_ids,
+            manifest.dataset_fingerprint,
+        )
+    except DatasetRegistryError as exc:
+        raise ModelArtifactError("model_stale", str(exc)) from exc
+    catalog = scan_recording_ids(data_root, revision.revision.recording_ids, profile)
+    return load_current_model(root_path, catalog, profile)
+
+
+def activate_model(
+    root: str | Path,
+    model_id: str,
+    dataset_root: Path,
+    data_root: Path,
+    profile: CalibrationProfile,
+) -> ModelCatalogEntry:
+    root_path = _model_root(root, create=False)
+    entry = inspect_model(
+        root_path,
+        model_id,
+        dataset_root,
+        data_root,
+        profile,
+    )
+    if not entry.activation_allowed or entry.recording_ids is None:
+        raise ModelArtifactError(entry.code, entry.message)
+    manifest_bytes = _read_regular_file(
+        root_path / entry.model_id / "manifest.json",
+        "manifest.json",
+    )
+    manifest = _parse_manifest(manifest_bytes, entry.model_id, profile.calibration_id)
+    catalog = scan_recording_ids(data_root, entry.recording_ids, profile)
+    _validate_dataset(manifest, catalog)
+    model_bytes = _read_model_bytes(root_path, manifest)
+    try:
+        candidate = joblib.load(io.BytesIO(model_bytes))
+    except Exception as exc:
+        raise ModelArtifactError(
+            "model_incompatible",
+            f"Could not load model artifact: {exc}",
+        ) from exc
+    _validate_loaded_estimator(candidate)
+    pointer = {
+        "artifact_schema_version": MODEL_ARTIFACT_SCHEMA_VERSION,
+        "model_id": entry.model_id,
+        "manifest_sha256": _sha256(manifest_bytes),
+    }
+    _atomic_replace_pointer(root_path, _json_bytes(pointer))
+    return inspect_model(
+        root_path,
+        entry.model_id,
+        dataset_root,
+        data_root,
+        profile,
+        active_model_id=entry.model_id,
+    )
+
+
+def delete_model_artifact(
+    root: str | Path,
+    model_id: str,
+    profile: CalibrationProfile,
+) -> bool:
+    root_path = _model_root(root, create=False)
+    safe_id = _validate_model_id(model_id)
+    directory = root_path / safe_id
+    if directory.is_symlink() or not directory.is_dir():
+        raise ModelArtifactError("model_missing", f"Unknown model: {safe_id}")
+    active_id = _active_model_id(root_path, profile)
+    was_active = active_id == safe_id
+    staged = root_path / f".deleting-{safe_id}-{uuid.uuid4().hex}"
+    os.replace(directory, staged)
+    try:
+        if was_active:
+            pointer = root_path / "current.json"
+            if pointer.is_symlink() or not pointer.is_file():
+                raise ModelArtifactError(
+                    "model_incompatible",
+                    "Active model pointer is unsafe",
+                )
+            pointer.unlink()
+            _fsync_directory(root_path)
+        shutil.rmtree(staged)
+        _fsync_directory(root_path)
+    except Exception:
+        if staged.exists() and not directory.exists():
+            os.replace(staged, directory)
+            _fsync_directory(root_path)
+        raise
+    return was_active
+
+
 def _validate_training_result(result: TrainingResult) -> None:
     _validate_loaded_estimator(result.model)
     all_items = (*result.split.train, *result.split.holdout)
@@ -716,26 +1084,7 @@ def _build_manifest(
 
 
 def _atomic_replace_pointer(root: Path, pointer_bytes: bytes) -> None:
-    destination = root / "current.json"
-    if destination.is_symlink():
-        raise ModelArtifactError("model_incompatible", "current.json cannot be a symlink")
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=".current-",
-        suffix=".tmp",
-        dir=root,
-    )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            descriptor = -1
-            handle.write(pointer_bytes)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, destination)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        temporary.unlink(missing_ok=True)
+    _atomic_write_file(root, "current.json", pointer_bytes)
 
 
 def publish_model(
@@ -745,6 +1094,7 @@ def publish_model(
     model_id: str | None = None,
     created_at: datetime | None = None,
     activation_gate: ModelActivationGate | None = None,
+    display_name: str | None = None,
 ) -> ModelManifest:
     """Publish one immutable artifact, then atomically make it current."""
     root_path = _model_root(root, create=True)
@@ -754,6 +1104,9 @@ def publish_model(
         raise ModelArtifactError("model_incompatible", "created_at must include a timezone")
     chosen_id = _validate_model_id(
         model_id or f"model-{timestamp.astimezone(UTC):%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:12]}"
+    )
+    normalized_display_name = (
+        validate_model_display_name(display_name) if display_name is not None else None
     )
     destination = root_path / chosen_id
     if destination.exists() or destination.is_symlink():
@@ -775,6 +1128,10 @@ def publish_model(
         staged_model.mkdir()
         (staged_model / "model.joblib").write_bytes(model_bytes)
         (staged_model / "manifest.json").write_bytes(manifest_bytes)
+        if normalized_display_name is not None:
+            (staged_model / "display.json").write_bytes(
+                _json_bytes(_model_display_payload(chosen_id, normalized_display_name))
+            )
 
         manifest_bytes = _read_regular_file(staged_model / "manifest.json", "staged manifest")
         staged_model_bytes = _read_regular_file(staged_model / "model.joblib", "staged model")
@@ -813,12 +1170,24 @@ def publish_model(
 
 __all__ = [
     "MODEL_ARTIFACT_SCHEMA_VERSION",
+    "MODEL_DISPLAY_NAME_MAX_LENGTH",
+    "MODEL_DISPLAY_SCHEMA_VERSION",
     "LoadedModel",
     "ModelActivationGate",
     "ModelArtifactError",
+    "ModelCatalog",
+    "ModelCatalogEntry",
     "ModelManifest",
     "ModelStatus",
+    "activate_model",
+    "delete_model_artifact",
     "inspect_current_model",
+    "inspect_model",
+    "list_models",
     "load_current_model",
+    "load_current_registry_model",
     "publish_model",
+    "read_model_display_name",
+    "set_model_display_name",
+    "validate_model_display_name",
 ]

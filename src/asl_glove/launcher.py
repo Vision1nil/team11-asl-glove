@@ -232,6 +232,7 @@ def build_application(
         caption_controller=caption_controller,
         data_root=settings.data_root,
         model_root=settings.model_root,
+        dataset_root=settings.dataset_root,
     )
     app.state.settings = settings
     return app

@@ -80,13 +80,36 @@ def test_data_and_model_roots_are_required_absolute_paths() -> None:
 def test_root_parsing_preserves_absolute_syntax_without_creating_paths(tmp_path: Path) -> None:
     data_root = tmp_path / "missing" / "raw"
     model_root = tmp_path / "missing" / "models"
+    dataset_root = tmp_path / "missing" / "datasets"
 
-    settings = Settings.from_mapping({"DATA_ROOT": str(data_root), "MODEL_ROOT": str(model_root)})
+    settings = Settings.from_mapping(
+        {
+            "DATA_ROOT": str(data_root),
+            "MODEL_ROOT": str(model_root),
+            "DATASET_ROOT": str(dataset_root),
+        }
+    )
 
     assert settings.data_root == data_root
     assert settings.model_root == model_root
+    assert settings.dataset_root == dataset_root
     assert data_root.exists() is False
     assert model_root.exists() is False
+    assert dataset_root.exists() is False
+
+
+def test_dataset_root_defaults_next_to_recordings_for_old_env_files() -> None:
+    settings = Settings.from_mapping(ROOT_VALUES)
+
+    assert settings.dataset_root == Path("/home/team11/asl-glove-runtime/datasets")
+
+
+def test_explicit_dataset_root_must_be_absolute() -> None:
+    explicit = Settings.from_mapping(ROOT_VALUES | {"DATASET_ROOT": "/srv/asl-glove/datasets"})
+    assert explicit.dataset_root == Path("/srv/asl-glove/datasets")
+
+    with pytest.raises(SettingsError, match=r"DATASET_ROOT.*absolute"):
+        Settings.from_mapping(ROOT_VALUES | {"DATASET_ROOT": "runtime/datasets"})
 
 
 def test_env_file_parser_handles_comments_quotes_and_blank_values(tmp_path: Path) -> None:
