@@ -188,7 +188,7 @@ async def test_open_sends_exact_server_side_transcription_configuration() -> Non
 
     assert connector.calls == [
         (
-            "wss://api.openai.com/v1/realtime?model=gpt-realtime-whisper",
+            "wss://api.openai.com/v1/realtime?intent=transcription",
             {"additional_headers": {"Authorization": f"Bearer {API_KEY}"}},
         )
     ]
@@ -213,16 +213,14 @@ async def test_open_sends_exact_server_side_transcription_configuration() -> Non
 
 
 @pytest.mark.anyio
-async def test_open_url_encodes_a_configured_model_name() -> None:
+async def test_open_keeps_the_model_out_of_the_transcription_connection_query() -> None:
     websocket = FakeWebSocket()
     connector = FakeConnector(websocket)
     session = session_for(connector, model="future model/preview")
 
     await open_ready(session, websocket)
 
-    assert connector.calls[0][0] == (
-        "wss://api.openai.com/v1/realtime?model=future+model%2Fpreview"
-    )
+    assert connector.calls[0][0] == ("wss://api.openai.com/v1/realtime?intent=transcription")
 
 
 @pytest.mark.anyio

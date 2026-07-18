@@ -120,10 +120,12 @@ def _nonblank(name: str, value: str) -> str:
     return value.strip()
 
 
-def _realtime_url(base_url: str, model: str) -> str:
+def _transcription_url(base_url: str) -> str:
     parts = urlsplit(base_url)
-    query = [(name, value) for name, value in parse_qsl(parts.query) if name != "model"]
-    query.append(("model", model))
+    query = [
+        (name, value) for name, value in parse_qsl(parts.query) if name not in {"intent", "model"}
+    ]
+    query.append(("intent", "transcription"))
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
@@ -530,7 +532,7 @@ class OpenAITranscriptionSession:
         try:
             try:
                 websocket = await self._connector(
-                    _realtime_url(self._base_url, self._model),
+                    _transcription_url(self._base_url),
                     additional_headers={"Authorization": f"Bearer {self._api_key}"},
                 )
             except asyncio.CancelledError:
