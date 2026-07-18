@@ -225,6 +225,14 @@ def test_training_page_exposes_real_dataset_and_saved_model_management() -> None
     assert "confirmation_model_id" in javascript
     assert "requestJson(`/api/models/${encodeURIComponent(model.model_id)}/name`" in javascript
     assert "display_name" in javascript
+    assert (
+        '<div class="model-training-controls">\n'
+        '            <label for="model-name-input">Model name (optional)</label>'
+    ) in html
+    assert (
+        '<div class="model-training-controls">\n'
+        '            <p class="field-kicker" id="session-title">'
+    ) not in html
 
 
 def test_prediction_page_can_explicitly_switch_saved_models() -> None:
