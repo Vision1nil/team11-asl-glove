@@ -279,14 +279,17 @@ class FakeDriver:
     def __init__(self, spi: object, **kwargs: object) -> None:
         self.spi = spi
         self.kwargs = kwargs
+        self.inputs: list[Image.Image] = []
         self.images: list[Image.Image] = []
 
     def image(self, frame: Image.Image) -> None:
         rotation = self.kwargs["rotation"]
-        expected_size = (240, 320) if rotation in {0, 180} else (320, 240)
-        if frame.size != expected_size:
-            raise ValueError(f"driver expected {expected_size}, got {frame.size}")
-        self.images.append(frame)
+        physical = frame.rotate(rotation, expand=True) if rotation else frame
+        panel_size = (self.kwargs["width"], self.kwargs["height"])
+        if physical.width > panel_size[0] or physical.height > panel_size[1]:
+            raise ValueError(f"image {physical.size} exceeds panel {panel_size}")
+        self.inputs.append(frame)
+        self.images.append(physical)
 
 
 class FakeST7789Module:
@@ -354,36 +357,64 @@ def test_enabled_factory_configures_real_native_panel_and_symbolic_gpio() -> Non
         "rotation": 90,
         "baudrate": 24_000_000,
     }
-    assert driver.images == [frame]
+    assert driver.inputs == [frame]
+    assert driver.images[0].size == (240, 320)
     assert digitalio.created[3].direction is digitalio.Direction.OUTPUT
     assert digitalio.created[3].value is False
     assert all(gpio.deinit_calls == 1 for gpio in digitalio.created)
 
 
-@pytest.mark.parametrize(
-    ("rotation", "driver_frame_size"),
-    [(0, (240, 320)), (90, (320, 240)), (180, (240, 320)), (270, (320, 240))],
-)
-def test_sink_adapts_fixed_landscape_frame_to_each_driver_rotation(
-    rotation: int,
-    driver_frame_size: tuple[int, int],
-) -> None:
-    importer, _, _, st7789 = fake_hardware_modules()
-    sink = create_display_sink(
-        enabled=True,
-        rotation=rotation,
-        module_importer=importer,
-    )
-    frame = Image.new("RGB", (320, 240), (1, 2, 3))
+def test_landscape_rotations_produce_opposite_asymmetric_physical_buffers() -> None:
+    frame = Image.new("RGB", (320, 240), (0, 0, 0))
+    frame.paste((255, 0, 0), (0, 0, 24, 24))
+    frame.paste((0, 255, 0), (296, 0, 320, 24))
+    frame.paste((0, 0, 255), (296, 216, 320, 240))
+    frame.paste((255, 200, 0), (0, 216, 24, 240))
+    physical: dict[int, Image.Image] = {}
 
-    sink.show(frame)
-    sink.close()
+    for rotation in (90, 270):
+        importer, _, _, st7789 = fake_hardware_modules()
+        sink = create_display_sink(
+            enabled=True,
+            rotation=rotation,
+            module_importer=importer,
+        )
+        sink.show(frame)
+        sink.close()
+        driver = st7789.instances[0]
+        assert driver.inputs == [frame]
+        physical[rotation] = driver.images[0]
 
-    assert st7789.instances[0].images[0].size == driver_frame_size
-    if rotation in {90, 270}:
-        assert st7789.instances[0].images[0] is frame
-    else:
-        assert st7789.instances[0].images[0] is not frame
+    assert physical[90].size == physical[270].size == (240, 320)
+    assert ImageChops.difference(physical[90], frame.rotate(90, expand=True)).getbbox() is None
+    assert ImageChops.difference(physical[270], frame.rotate(270, expand=True)).getbbox() is None
+    assert ImageChops.difference(physical[90], physical[270]).getbbox() is not None
+
+
+@pytest.mark.parametrize("rotation", [0, 180])
+def test_factory_rejects_portrait_rotation_before_hardware_import(rotation: int) -> None:
+    imports: list[str] = []
+
+    def importer(name: str) -> object:
+        imports.append(name)
+        raise AssertionError("hardware must not be imported")
+
+    with pytest.raises(DisplayError, match=r"landscape.*90.*270"):
+        create_display_sink(
+            enabled=True,
+            rotation=rotation,
+            module_importer=importer,
+        )
+
+    assert imports == []
+
+
+@pytest.mark.parametrize("rotation", [0, 180])
+def test_real_sink_rejects_portrait_rotation(rotation: int) -> None:
+    driver = FakeDriver(FakeSPI(), width=240, height=320, rotation=rotation)
+
+    with pytest.raises(DisplayError, match=r"landscape.*90.*270"):
+        ST7789DisplaySink(driver, (), backlight=None, rotation=rotation)
 
 
 @pytest.mark.parametrize("rotation", [-90, 45, 360, True])
@@ -542,6 +573,78 @@ async def wait_for_thread_event(event: threading.Event) -> None:
 def test_worker_requires_a_positive_finite_io_timeout(io_timeout_s: object) -> None:
     with pytest.raises(ValueError, match="io_timeout_s"):
         CaptionDisplayWorker(RecordingSink(), io_timeout_s=io_timeout_s)
+
+
+@pytest.mark.parametrize(
+    "partial_redraw_interval",
+    [-1.0, math.inf, math.nan, True, None, "0.25"],
+)
+def test_worker_requires_a_finite_nonnegative_partial_interval(
+    partial_redraw_interval: object,
+) -> None:
+    with pytest.raises(ValueError, match="partial_redraw_interval"):
+        CaptionDisplayWorker(
+            RecordingSink(),
+            partial_redraw_interval=partial_redraw_interval,
+        )
+
+
+@pytest.mark.anyio
+async def test_worker_accepts_zero_partial_interval_and_closes() -> None:
+    sink = RecordingSink()
+    worker = CaptionDisplayWorker(
+        sink,
+        renderer=LabelRenderer(),
+        to_thread=immediate_to_thread,
+        partial_redraw_interval=0.0,
+    )
+    await worker.start()
+    await worker.submit(view("listening", partial="first"))
+    await worker.wait_idle()
+    await worker.submit(view("listening", partial="second"))
+    await worker.wait_idle()
+
+    await asyncio.wait_for(worker.close(), timeout=0.5)
+
+    assert [frame.info["label"][3] for frame in sink.frames[:2]] == ["first", "second"]
+    assert sink.close_calls == 1
+
+
+class BlockingThrottleSleep:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.delays: list[float] = []
+
+    async def __call__(self, delay: float) -> None:
+        self.delays.append(delay)
+        self.started.set()
+        await self.release.wait()
+
+
+@pytest.mark.anyio
+async def test_close_interrupts_a_long_but_finite_partial_throttle() -> None:
+    throttle_sleep = BlockingThrottleSleep()
+    worker = CaptionDisplayWorker(
+        RecordingSink(),
+        renderer=LabelRenderer(),
+        sleep=throttle_sleep,
+        to_thread=immediate_to_thread,
+        partial_redraw_interval=10_000.0,
+    )
+    await worker.start()
+    await worker.submit(view("listening", partial="first"))
+    await worker.wait_idle()
+    await worker.submit(view("listening", partial="second"))
+    await throttle_sleep.started.wait()
+
+    try:
+        await asyncio.wait_for(worker.close(), timeout=0.5)
+    finally:
+        throttle_sleep.release.set()
+        await asyncio.wait_for(worker.close(), timeout=0.5)
+
+    assert throttle_sleep.delays == [pytest.approx(10_000.0)]
 
 
 @pytest.mark.anyio

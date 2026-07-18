@@ -29,6 +29,7 @@ MAX_RENDER_TEXT_CHARS = 4_096
 # Prefix searches never shape an unbounded substring, keeping long-word work
 # linear in input length with a small constant upper bound.
 MAX_WORD_FRAGMENT_CHARS = 128
+LANDSCAPE_ROTATIONS = frozenset({90, 270})
 
 PAPER = (247, 244, 236)
 INK = (27, 30, 35)
@@ -529,12 +530,10 @@ class ST7789DisplaySink:
         backlight: object | None,
         rotation: int,
     ) -> None:
-        if isinstance(rotation, bool) or rotation not in {0, 90, 180, 270}:
-            raise DisplayError("LCD rotation must be one of 0, 90, 180, or 270.")
+        _validate_caption_rotation(rotation)
         self._driver = driver
         self._gpio = gpio
         self._backlight = backlight
-        self._rotation = rotation
         self._closed = False
 
     def show(self, frame: Image.Image) -> None:
@@ -542,13 +541,8 @@ class ST7789DisplaySink:
             raise DisplayError("LCD is already closed.")
         if frame.mode != "RGB" or frame.size != (FRAME_WIDTH, FRAME_HEIGHT):
             raise DisplayError("LCD frames must be RGB images sized 320x240.")
-        prepared = frame
-        if self._rotation == 0:
-            prepared = frame.transpose(Image.Transpose.ROTATE_90)
-        elif self._rotation == 180:
-            prepared = frame.transpose(Image.Transpose.ROTATE_270)
         try:
-            self._driver.image(prepared)  # type: ignore[attr-defined]
+            self._driver.image(frame)  # type: ignore[attr-defined]
         except DisplayError:
             raise
         except Exception as exc:
@@ -587,8 +581,7 @@ def create_display_sink(
     """Build disabled output or explicitly initialize the real R4 LCD."""
     if not enabled:
         return NoopDisplaySink()
-    if isinstance(rotation, bool) or rotation not in {0, 90, 180, 270}:
-        raise DisplayError("LCD rotation must be one of 0, 90, 180, or 270.")
+    _validate_caption_rotation(rotation)
     if isinstance(baudrate, bool) or baudrate <= 0:
         raise DisplayError("LCD baudrate must be positive.")
 
@@ -711,8 +704,13 @@ class CaptionDisplayWorker:
         partial_redraw_interval: float = 0.25,
         io_timeout_s: float = 1.0,
     ) -> None:
-        if partial_redraw_interval < 0:
-            raise ValueError("partial_redraw_interval cannot be negative")
+        if (
+            isinstance(partial_redraw_interval, bool)
+            or not isinstance(partial_redraw_interval, Real)
+            or not math.isfinite(partial_redraw_interval)
+            or partial_redraw_interval < 0
+        ):
+            raise ValueError("partial_redraw_interval must be a finite non-negative real number")
         if (
             isinstance(io_timeout_s, bool)
             or not isinstance(io_timeout_s, Real)
@@ -726,9 +724,10 @@ class CaptionDisplayWorker:
         self._monotonic = monotonic
         self._sleep = sleep
         self._to_thread = to_thread
-        self._partial_redraw_interval = partial_redraw_interval
+        self._partial_redraw_interval = float(partial_redraw_interval)
         self._io_timeout_s = float(io_timeout_s)
         self._queue: asyncio.Queue[CaptionDisplayView | object] = asyncio.Queue(maxsize=1)
+        self._queue_changed = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._last_submitted: CaptionDisplayView | None = None
         self._last_rendered: CaptionDisplayView | None = None
@@ -781,6 +780,7 @@ class CaptionDisplayWorker:
         else:
             self._queue.task_done()
         self._queue.put_nowait(item)
+        self._queue_changed.set()
 
     async def _run(self) -> None:
         try:
@@ -795,9 +795,9 @@ class CaptionDisplayWorker:
                         await self._show_view(_OFF_VIEW, force=True)
                         return
                     assert isinstance(candidate, CaptionDisplayView)
-                    delay = self._partial_delay(candidate)
-                    if delay > 0:
-                        await self._sleep(delay)
+                    while (delay := self._partial_delay(candidate)) > 0:
+                        if not await self._wait_for_delay_or_update(delay):
+                            break
                         candidate, additional = self._drain_latest(candidate)
                         drained += additional
                         if candidate is self._STOP:
@@ -825,8 +825,30 @@ class CaptionDisplayWorker:
             try:
                 candidate = self._queue.get_nowait()
             except asyncio.QueueEmpty:
+                self._queue_changed.clear()
                 return candidate, drained
             drained += 1
+
+    async def _wait_for_delay_or_update(self, delay: float) -> bool:
+        sleeper = asyncio.create_task(self._sleep(delay))
+        updated = asyncio.create_task(self._queue_changed.wait())
+        tasks = (sleeper, updated)
+        try:
+            done, pending = await asyncio.wait(
+                tasks,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except asyncio.CancelledError:
+            for task in tasks:
+                task.cancel()
+                task.add_done_callback(_consume_task_result)
+            raise
+        for task in pending:
+            task.cancel()
+            task.add_done_callback(_consume_task_result)
+        for task in done:
+            _consume_task_result(task)
+        return updated in done
 
     def _partial_delay(self, candidate: CaptionDisplayView) -> float:
         if (
@@ -948,6 +970,11 @@ def _newest_utterance_tail(utterances: tuple[str, ...]) -> tuple[str, ...]:
             remaining -= len(retained)
     newest_first.reverse()
     return tuple(newest_first)
+
+
+def _validate_caption_rotation(rotation: int) -> None:
+    if isinstance(rotation, bool) or rotation not in LANDSCAPE_ROTATIONS:
+        raise DisplayError("Caption LCD requires landscape rotation 90 or 270.")
 
 
 def _close_gpio(gpio: list[object]) -> None:
