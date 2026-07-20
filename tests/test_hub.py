@@ -141,6 +141,24 @@ def test_default_state_is_honestly_disconnected_and_unavailable() -> None:
     assert state["calibration"]["status"] == "missing"
     assert state["model"]["status"] == "missing"
     assert state["prediction"]["confirmed"] is None
+    assert state["dataset"]["counts"] == {
+        "A": 0,
+        "B": 0,
+        "C": 0,
+        "MILK": 0,
+        "NEUTRAL": 0,
+        "OTHER": 0,
+    }
+    assert state["prediction"]["probabilities"] == {
+        "A": 0.0,
+        "B": 0.0,
+        "C": 0.0,
+        "MILK": 0.0,
+        "NEUTRAL": 0.0,
+        "OTHER": 0.0,
+    }
+    assert state["workflow"]["available"] is False
+    assert "motion" not in state
     assert state["captions"] == {
         "available": False,
         "enabled": False,
@@ -170,6 +188,53 @@ def test_source_snapshot_becomes_json_safe_dashboard_state() -> None:
     }
     assert state["transport"]["valid_packets"] == 1
     assert state["transport"]["missing_packets"] == 0
+
+
+def test_v2_source_snapshot_preserves_motion_and_acceleration_fields_as_json_arrays() -> None:
+    packet = SensorPacket(
+        schema_version=2,
+        boot_id=88,
+        sequence=4,
+        timestamp_ms=80,
+        flex=(100, 200, 300, 400, 500),
+        capture_id=41,
+        gyro_mdps=(-850, 125, 3100),
+        angle_mdeg=(-25, 10, 84),
+        accel_mg=(12, -31, 1004),
+    )
+    snapshot = SourceSnapshot(
+        source_name="serial",
+        is_simulated=False,
+        connected=True,
+        last_error=None,
+        reconnect_attempts=1,
+        stream=StreamSnapshot(
+            valid_packets=1,
+            malformed_packets=0,
+            missing_packets=0,
+            duplicate_packets=0,
+            out_of_order_packets=0,
+            restarts=0,
+            last_packet=packet,
+            last_received_at=12.3,
+            stale=False,
+        ),
+    )
+
+    state = source_dashboard_state(snapshot)
+
+    assert state["schema_version"] == 1
+    assert state["packet"] == {
+        "schema_version": 2,
+        "boot_id": 88,
+        "sequence": 4,
+        "timestamp_ms": 80,
+        "capture_id": 41,
+        "flex": [100, 200, 300, 400, 500],
+        "gyro_mdps": [-850, 125, 3100],
+        "angle_mdeg": [-25, 10, 84],
+        "accel_mg": [12, -31, 1004],
+    }
 
 
 @pytest.mark.anyio
@@ -353,7 +418,10 @@ async def test_identical_patch_does_not_wake_waiters() -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("name", ["source", "transport", "packet", "schema_version", "unknown"])
+@pytest.mark.parametrize(
+    "name",
+    ["source", "transport", "packet", "motion", "schema_version", "unknown"],
+)
 async def test_patch_sections_rejects_non_operational_sections(name: str) -> None:
     hub = SensorHub()
 

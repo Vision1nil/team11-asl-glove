@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dry-run or apply the one-time legacy dataset registry migration."""
+"""Report that the legacy dataset registry migration is retired."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Lossless one-time bootstrap of the legacy A/B/C runtime into the registry."""
+"""Retired schema-v1 dataset migration compatibility surface."""
 
 from __future__ import annotations
 
@@ -405,7 +405,11 @@ def migrate_legacy_runtime(
     model_root: Path,
     apply: bool,
 ) -> MigrationReport:
-    """Discover legacy state and optionally publish an immutable registry history."""
+    """Reject every retired schema-v1 migration request without inspecting paths."""
+    raise DatasetMigrationError(
+        "legacy_migration_retired",
+        "Legacy schema-v1 migration is retired; use isolated unified-v2 storage",
+    )
     data_path = Path(data_root)
     dataset_path = Path(dataset_root)
     model_path = Path(model_root)

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from asl_glove.audio import AudioClear
 from asl_glove.captions import CaptionControllerError
+from asl_glove.features import LEAN_FULL_RANGE_ADC_PROFILE
 from asl_glove.hub import SensorHub
 from asl_glove.launcher import (
     CaptionCleanupBudgets,
@@ -201,9 +202,7 @@ def test_demo_flag_is_explicit_and_builds_simulated_application(tmp_path: Path) 
     assert isinstance(app.state.source, DemoSensorSource)
     assert app.state.source.is_simulated is True
     assert isinstance(app.state.packet_feed, PacketFeed)
-    assert app.state.workflow is not None
-    assert app.state.workflow._data_root == tmp_path / "runtime" / "recordings"
-    assert app.state.workflow._model_root == tmp_path / "runtime" / "models"
+    assert app.state.workflow is None
 
 
 def test_default_application_refuses_blank_real_serial_port(tmp_path: Path) -> None:
@@ -222,6 +221,42 @@ def test_real_application_remains_serial_when_port_is_configured(tmp_path: Path)
 
     assert isinstance(app.state.source, SerialSensorSource)
     assert app.state.source.is_simulated is False
+    assert isinstance(app.state.packet_feed, PacketFeed)
+    assert app.state.workflow is None
+
+
+def test_unified_workflow_is_opt_in_schema_v2_and_requires_real_serial(
+    tmp_path: Path,
+) -> None:
+    env_path = tmp_path / ".env"
+    write_env(env_path, source="serial", port="/dev/ttyUSB0")
+    unified_values = {
+        "UNIFIED_DATA_ROOT": str(tmp_path / "unified" / "recordings"),
+        "UNIFIED_DATASET_ROOT": str(tmp_path / "unified" / "datasets"),
+        "UNIFIED_MODEL_ROOT": str(tmp_path / "unified" / "models"),
+        "IMU_PROFILE_ID": "lsm6ds0_0x6a_fs500_map_px_py_pz_mount_r1",
+    }
+
+    real_app = build_application(
+        env_path=env_path,
+        demo=False,
+        environ=unified_values,
+    )
+    demo_app = build_application(
+        env_path=env_path,
+        demo=True,
+        environ=unified_values,
+    )
+
+    assert real_app.state.workflow is not None
+    assert real_app.state.workflow._data_root == tmp_path / "unified" / "recordings"
+    assert real_app.state.workflow._dataset_root == tmp_path / "unified" / "datasets"
+    assert real_app.state.workflow._model_root == tmp_path / "unified" / "models"
+    assert real_app.state.workflow._profile == LEAN_FULL_RANGE_ADC_PROFILE
+    assert real_app.state.workflow._imu_profile_id == "lsm6ds0_0x6a_fs500_map_px_py_pz_mount_r1"
+    assert real_app.state.workflow._capture._required_schema_version == 2
+    assert real_app.state.workflow._capture._motion_preparer is real_app.state.source
+    assert demo_app.state.workflow is None
 
 
 def test_runtime_dependencies_include_websocket_server() -> None:

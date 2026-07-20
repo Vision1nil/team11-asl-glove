@@ -9,6 +9,7 @@ from copy import deepcopy
 from typing import Any, Protocol
 
 from asl_glove.captions import default_caption_dashboard_state
+from asl_glove.motion import MOTION_LABELS
 from asl_glove.packet_feed import PacketFeed
 from asl_glove.protocol import SensorPacket
 from asl_glove.sources import SourceSnapshot
@@ -17,7 +18,15 @@ DashboardState = dict[str, Any]
 LOGGER = logging.getLogger(__name__)
 SOURCE_STATE_KEYS = ("source", "transport", "packet")
 OPERATIONAL_STATE_KEYS = frozenset(
-    ("calibration", "captions", "collection", "dataset", "model", "prediction", "workflow")
+    (
+        "calibration",
+        "captions",
+        "collection",
+        "dataset",
+        "model",
+        "prediction",
+        "workflow",
+    )
 )
 
 
@@ -66,7 +75,7 @@ def default_dashboard_state() -> DashboardState:
             "sample_count": 0,
         },
         "dataset": {
-            "counts": {"A": 0, "B": 0, "C": 0},
+            "counts": {label: 0 for label in MOTION_LABELS},
             "total": 0,
             "fingerprint": None,
             "issues": [],
@@ -88,11 +97,12 @@ def default_dashboard_state() -> DashboardState:
             "stable_count": 0,
             "required_count": 0,
             "confirmed": None,
-            "probabilities": {"A": 0.0, "B": 0.0, "C": 0.0},
+            "probabilities": {label: 0.0 for label in MOTION_LABELS},
             "cooldown": False,
             "neutral_required": False,
         },
         "workflow": {
+            "available": False,
             "status": "idle",
             "operation": None,
             "operation_id": None,
@@ -110,12 +120,21 @@ def default_dashboard_state() -> DashboardState:
 def _packet_state(packet: SensorPacket | None) -> dict[str, object] | None:
     if packet is None:
         return None
-    return {
+    state: dict[str, object] = {
         "boot_id": packet.boot_id,
         "sequence": packet.sequence,
         "timestamp_ms": packet.timestamp_ms,
         "flex": list(packet.flex),
     }
+    if packet.schema_version == 2:
+        state |= {
+            "schema_version": packet.schema_version,
+            "capture_id": packet.capture_id,
+            "gyro_mdps": list(packet.gyro_mdps or ()),
+            "angle_mdeg": list(packet.angle_mdeg or ()),
+            "accel_mg": list(packet.accel_mg or ()),
+        }
+    return state
 
 
 def source_dashboard_state(snapshot: SourceSnapshot) -> DashboardState:
@@ -195,7 +214,7 @@ class SensorHub:
             return self._version
 
     async def patch_sections(self, **sections: Mapping[str, Any]) -> int:
-        """Shallow-merge selected operational sections in one atomic update."""
+        """Merge selected operational sections in one atomic update."""
         for name, values in sections.items():
             if name not in OPERATIONAL_STATE_KEYS:
                 raise ValueError(f"cannot patch section {name!r}")

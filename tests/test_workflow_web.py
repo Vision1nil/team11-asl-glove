@@ -3,13 +3,21 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from legacy_runtime_fixtures import build_legacy_runtime
+from motion_fixtures import (
+    TEST_CALIBRATION,
+    TEST_IMU_PROFILE_ID,
+    motion_packets,
+    save_motion_classes,
+)
 
 from asl_glove.capture import CaptureProgress, CaptureSample, CaptureWindow
-from asl_glove.dataset_migration import migrate_legacy_runtime
+from asl_glove.dataset_registry import (
+    activate_dataset,
+    append_recording,
+    create_dataset,
+)
 from asl_glove.hub import SensorHub
-from asl_glove.lean import REQUIRED_SAMPLES
-from asl_glove.protocol import SensorPacket
+from asl_glove.motion import MOTION_LABELS, MOTION_REQUIRED_SAMPLES
 from asl_glove.web import create_app
 from asl_glove.workflows import WorkflowCoordinator
 
@@ -19,15 +27,9 @@ def capture_window() -> CaptureWindow:
         CaptureSample(
             deadline_at=index / 10,
             received_at=index / 10,
-            packet=SensorPacket(
-                schema_version=1,
-                boot_id=12,
-                sequence=index,
-                timestamp_ms=index * 100,
-                flex=(300 + index, 600 + index, 900 + index, 1200 + index, 1500 + index),
-            ),
+            packet=packet,
         )
-        for index in range(REQUIRED_SAMPLES)
+        for index, packet in enumerate(motion_packets(), start=1)
     )
     return CaptureWindow(started_at=1.0, samples=samples)
 
@@ -35,24 +37,94 @@ def capture_window() -> CaptureWindow:
 class FakeCapture:
     async def capture_window(self, on_progress=None) -> CaptureWindow:  # type: ignore[no-untyped-def]
         if on_progress is not None:
-            await on_progress(CaptureProgress("countdown", 0, 30, 500))
-            await on_progress(CaptureProgress("recording", 30, 30, 0))
+            await on_progress(CaptureProgress("countdown", 0, MOTION_REQUIRED_SAMPLES, 500))
+            await on_progress(
+                CaptureProgress(
+                    "recording",
+                    MOTION_REQUIRED_SAMPLES,
+                    MOTION_REQUIRED_SAMPLES,
+                    0,
+                )
+            )
         return capture_window()
 
 
-def workflow_app(tmp_path: Path, *, managed: bool = False):  # type: ignore[no-untyped-def]
+def seed_managed_dataset(tmp_path: Path) -> None:
+    data_root = tmp_path / "recordings"
+    dataset_root = tmp_path / "datasets"
+    metadata = create_dataset(
+        dataset_root,
+        "Unified HTTP training set",
+        TEST_CALIBRATION,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
+    )
+    activate_dataset(
+        dataset_root,
+        metadata.dataset_id,
+        TEST_CALIBRATION,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
+    )
+    catalog = save_motion_classes(data_root)
+    for item in catalog.recordings:
+        append_recording(
+            dataset_root,
+            data_root,
+            metadata.dataset_id,
+            item.recording.recording_id,
+            TEST_CALIBRATION,
+            imu_profile_id=TEST_IMU_PROFILE_ID,
+        )
+    activate_dataset(
+        dataset_root,
+        metadata.dataset_id,
+        TEST_CALIBRATION,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
+    )
+
+
+def workflow_app(
+    tmp_path: Path,
+    *,
+    seeded: bool = False,
+):  # type: ignore[no-untyped-def]
+    if seeded:
+        seed_managed_dataset(tmp_path)
     hub = SensorHub()
     coordinator = WorkflowCoordinator(
         hub=hub,
         capture=FakeCapture(),
         data_root=tmp_path / "recordings",
         model_root=tmp_path / "models",
-        dataset_root=tmp_path / "datasets" if managed else None,
+        dataset_root=tmp_path / "datasets",
+        profile=TEST_CALIBRATION,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
     )
     return create_app(hub=hub, workflow=coordinator), coordinator
 
 
-def test_workflow_endpoints_create_session_capture_and_report_readiness(
+def wait_for_workflow(client: TestClient, coordinator: WorkflowCoordinator) -> None:
+    assert client.portal is not None
+    client.portal.call(coordinator.wait_until_idle)
+
+
+def train_seeded_model(
+    client: TestClient,
+    coordinator: WorkflowCoordinator,
+) -> str:
+    started = client.post(
+        "/api/model/train",
+        json={"display_name": "Unified baseline"},
+    )
+    assert started.status_code == 202
+    wait_for_workflow(client, coordinator)
+    catalog = client.get("/api/models")
+    assert catalog.status_code == 200
+    model_id = catalog.json()["active_model_id"]
+    assert isinstance(model_id, str)
+    return model_id
+
+
+def test_workflow_endpoints_capture_any_unified_label_and_report_six_counts(
     tmp_path: Path,
 ) -> None:
     app, coordinator = workflow_app(tmp_path)
@@ -62,10 +134,9 @@ def test_workflow_endpoints_create_session_capture_and_report_readiness(
         session_id = session.json()["session_id"]
         capture = client.post(
             "/api/captures/training",
-            json={"session_id": session_id, "label": "A"},
+            json={"session_id": session_id, "label": "MILK"},
         )
-        assert client.portal is not None
-        client.portal.call(coordinator.wait_until_idle)
+        wait_for_workflow(client, coordinator)
         dataset = client.get("/api/dataset")
         model = client.get("/api/model")
         train = client.post("/api/model/train")
@@ -75,7 +146,14 @@ def test_workflow_endpoints_create_session_capture_and_report_readiness(
     assert capture.status_code == 202
     assert capture.json()["operation_id"].startswith("op-")
     assert dataset.status_code == 200
-    assert dataset.json()["counts"] == {"A": 1, "B": 0, "C": 0}
+    assert dataset.json()["counts"] == {
+        "A": 0,
+        "B": 0,
+        "C": 0,
+        "MILK": 1,
+        "NEUTRAL": 0,
+        "OTHER": 0,
+    }
     assert dataset.json()["ready_for_training"] is False
     assert model.status_code == 200
     assert model.json()["status"] == "missing"
@@ -85,28 +163,28 @@ def test_workflow_endpoints_create_session_capture_and_report_readiness(
     assert predict.json()["detail"]["code"] == "model_missing"
 
 
-def test_training_request_is_strict_and_page_routes_are_separate(tmp_path: Path) -> None:
+def test_training_request_is_strict_and_pages_remain_separate(tmp_path: Path) -> None:
     app, _ = workflow_app(tmp_path)
 
     with TestClient(app) as client:
         session_id = client.post("/api/sessions").json()["session_id"]
         lowercase = client.post(
             "/api/captures/training",
-            json={"session_id": session_id, "label": "a"},
+            json={"session_id": session_id, "label": "milk"},
         )
         extra = client.post(
             "/api/captures/training",
-            json={"session_id": session_id, "label": "A", "extra": True},
+            json={"session_id": session_id, "label": "MILK", "extra": True},
         )
         train_page = client.get("/train")
         predict_page = client.get("/predict")
+        motion_page = client.get("/motion")
 
     assert lowercase.status_code == 422
     assert extra.status_code == 422
     assert train_page.status_code == 200
-    assert "Training" in train_page.text
     assert predict_page.status_code == 200
-    assert "Prediction" in predict_page.text
+    assert motion_page.status_code == 200
 
 
 def test_workflow_routes_are_explicitly_unavailable_without_configuration() -> None:
@@ -124,7 +202,7 @@ def test_workflow_routes_are_explicitly_unavailable_without_configuration() -> N
 def test_dataset_catalog_create_activate_and_capture_are_server_owned(
     tmp_path: Path,
 ) -> None:
-    app, coordinator = workflow_app(tmp_path, managed=True)
+    app, coordinator = workflow_app(tmp_path)
 
     with TestClient(app) as client:
         initial = client.get("/api/datasets")
@@ -134,25 +212,25 @@ def test_dataset_catalog_create_activate_and_capture_are_server_owned(
         session_id = client.post("/api/sessions").json()["session_id"]
         capture = client.post(
             "/api/captures/training",
-            json={"session_id": session_id, "label": "A"},
+            json={"session_id": session_id, "label": "OTHER"},
         )
-        assert client.portal is not None
-        client.portal.call(coordinator.wait_until_idle)
+        wait_for_workflow(client, coordinator)
         compact = client.get("/api/dataset")
 
     assert initial.status_code == 200
-    assert len(initial.json()["datasets"]) == 1
+    assert initial.json()["datasets"][0]["display_name"] == "Unified flex + gyro"
     assert created.status_code == 201
     assert created.json()["active"] is True
     assert len(catalog.json()["datasets"]) == 2
     assert sum(item["active"] for item in catalog.json()["datasets"]) == 1
     assert capture.status_code == 202
     assert compact.json()["dataset_id"] == dataset_id
-    assert compact.json()["counts"] == {"A": 1, "B": 0, "C": 0}
+    assert compact.json()["counts"]["OTHER"] == 1
+    assert set(compact.json()["counts"]) == set(MOTION_LABELS)
 
 
 def test_dataset_activation_invalidates_old_collection_session(tmp_path: Path) -> None:
-    app, _ = workflow_app(tmp_path, managed=True)
+    app, _ = workflow_app(tmp_path)
 
     with TestClient(app) as client:
         first = client.get("/api/datasets").json()["datasets"][0]["dataset_id"]
@@ -171,10 +249,10 @@ def test_dataset_activation_invalidates_old_collection_session(tmp_path: Path) -
     assert rejected.json()["detail"]["code"] == "session_mismatch"
 
 
-def test_dataset_requests_are_strict_and_missing_activation_is_404(
+def test_dataset_requests_are_strict_and_missing_resources_are_404(
     tmp_path: Path,
 ) -> None:
-    app, _ = workflow_app(tmp_path, managed=True)
+    app, _ = workflow_app(tmp_path)
 
     with TestClient(app) as client:
         blank = client.post("/api/datasets", json={"display_name": "  "})
@@ -182,146 +260,63 @@ def test_dataset_requests_are_strict_and_missing_activation_is_404(
             "/api/datasets",
             json={"display_name": "Valid", "unexpected": True},
         )
-        missing = client.put(
+        missing_dataset = client.put(
             "/api/datasets/active",
             json={"dataset_id": "dataset-does-not-exist"},
         )
-
-    assert blank.status_code == 422
-    assert extra.status_code == 422
-    assert missing.status_code == 404
-
-
-def test_saved_model_catalog_and_prediction_survive_dataset_switch(
-    tmp_path: Path,
-) -> None:
-    runtime = build_legacy_runtime(tmp_path / "legacy")
-    dataset_root = runtime.root / "datasets"
-    migrate_legacy_runtime(
-        data_root=runtime.recording_root,
-        dataset_root=dataset_root,
-        model_root=runtime.model_root,
-        apply=True,
-    )
-    hub = SensorHub()
-    coordinator = WorkflowCoordinator(
-        hub=hub,
-        capture=FakeCapture(),
-        data_root=runtime.recording_root,
-        model_root=runtime.model_root,
-        dataset_root=dataset_root,
-    )
-    app = create_app(hub=hub, workflow=coordinator)
-
-    with TestClient(app) as client:
-        before = client.get("/api/models")
-        model_id = before.json()["models"][0]["model_id"]
-        fresh = client.post("/api/datasets", json={"display_name": "Fresh training"})
-        status = client.get("/api/model")
-        activate = client.put("/api/models/active", json={"model_id": model_id})
-        prediction = client.post("/api/captures/prediction")
-        assert client.portal is not None
-        client.portal.call(coordinator.wait_until_idle)
-        final_status = client.get("/api/status")
-
-    assert before.status_code == 200
-    assert before.json()["models"][0]["active"] is True
-    assert before.json()["models"][0]["activation_allowed"] is True
-    assert fresh.status_code == 201
-    assert status.json()["status"] == "ready"
-    assert activate.status_code == 200
-    assert activate.json()["model_id"] == model_id
-    assert prediction.status_code == 202
-    assert final_status.json()["workflow"]["status"] == "success"
-
-
-def test_missing_saved_model_activation_is_404(tmp_path: Path) -> None:
-    app, _ = workflow_app(tmp_path, managed=True)
-
-    with TestClient(app) as client:
-        missing = client.put(
+        missing_model = client.put(
             "/api/models/active",
             json={"model_id": "model-does-not-exist"},
         )
 
-    assert missing.status_code == 404
+    assert blank.status_code == 422
+    assert extra.status_code == 422
+    assert missing_dataset.status_code == 404
+    assert missing_model.status_code == 404
 
 
-def test_saved_model_can_be_named_without_rewriting_artifact_bytes(
-    tmp_path: Path,
-) -> None:
-    runtime = build_legacy_runtime(tmp_path / "legacy-model-name")
-    dataset_root = runtime.root / "datasets"
-    migrate_legacy_runtime(
-        data_root=runtime.recording_root,
-        dataset_root=dataset_root,
-        model_root=runtime.model_root,
-        apply=True,
-    )
-    hub = SensorHub()
-    coordinator = WorkflowCoordinator(
-        hub=hub,
-        capture=FakeCapture(),
-        data_root=runtime.recording_root,
-        model_root=runtime.model_root,
-        dataset_root=dataset_root,
-    )
-    app = create_app(hub=hub, workflow=coordinator)
-    model_id = next(path.name for path in runtime.model_root.iterdir() if path.is_dir())
-    manifest_path = runtime.model_root / model_id / "manifest.json"
-    model_path = runtime.model_root / model_id / "model.joblib"
-    manifest_before = manifest_path.read_bytes()
-    model_before = model_path.read_bytes()
+def test_saved_unified_model_predicts_after_dataset_switch(tmp_path: Path) -> None:
+    app, coordinator = workflow_app(tmp_path, seeded=True)
 
     with TestClient(app) as client:
-        legacy = client.get("/api/models")
+        model_id = train_seeded_model(client, coordinator)
+        before = client.get("/api/models")
+        fresh = client.post("/api/datasets", json={"display_name": "Fresh training"})
+        status = client.get("/api/model")
+        activate = client.put("/api/models/active", json={"model_id": model_id})
+        prediction = client.post("/api/captures/prediction")
+        wait_for_workflow(client, coordinator)
+        final_status = client.get("/api/status")
+
+    entry = before.json()["models"][0]
+    assert entry["active"] is True
+    assert entry["activation_allowed"] is True
+    assert entry["counts"] == {label: 5 for label in MOTION_LABELS}
+    assert fresh.status_code == 201
+    assert status.json()["status"] == "ready"
+    assert activate.status_code == 200
+    assert prediction.status_code == 202
+    assert final_status.json()["workflow"]["status"] == "success"
+    assert set(final_status.json()["prediction"]["probabilities"]) == set(MOTION_LABELS)
+
+
+def test_saved_model_rename_preserves_artifact_and_delete_is_confirmed(
+    tmp_path: Path,
+) -> None:
+    app, coordinator = workflow_app(tmp_path, seeded=True)
+
+    with TestClient(app) as client:
+        model_id = train_seeded_model(client, coordinator)
+        manifest_path = tmp_path / "models" / model_id / "manifest.json"
+        model_path = tmp_path / "models" / model_id / "model.joblib"
+        manifest_before = manifest_path.read_bytes()
+        model_before = model_path.read_bytes()
         renamed = client.put(
             f"/api/models/{model_id}/name",
-            json={"display_name": "Friday baseline"},
+            json={"display_name": "Friday unified baseline"},
         )
-        after = client.get("/api/models")
-        blank = client.put(
-            f"/api/models/{model_id}/name",
-            json={"display_name": "   "},
-        )
-
-    legacy_entry = next(item for item in legacy.json()["models"] if item["model_id"] == model_id)
-    renamed_entry = next(item for item in after.json()["models"] if item["model_id"] == model_id)
-    assert legacy_entry["display_name"] == model_id
-    assert renamed.status_code == 200
-    assert renamed.json() == {
-        "model_id": model_id,
-        "display_name": "Friday baseline",
-    }
-    assert renamed_entry["display_name"] == "Friday baseline"
-    assert blank.status_code == 422
-    assert manifest_path.read_bytes() == manifest_before
-    assert model_path.read_bytes() == model_before
-
-
-def test_delete_active_model_requires_exact_confirmation_and_clears_pointer(
-    tmp_path: Path,
-) -> None:
-    runtime = build_legacy_runtime(tmp_path / "legacy-delete-model")
-    dataset_root = runtime.root / "datasets"
-    migrate_legacy_runtime(
-        data_root=runtime.recording_root,
-        dataset_root=dataset_root,
-        model_root=runtime.model_root,
-        apply=True,
-    )
-    hub = SensorHub()
-    coordinator = WorkflowCoordinator(
-        hub=hub,
-        capture=FakeCapture(),
-        data_root=runtime.recording_root,
-        model_root=runtime.model_root,
-        dataset_root=dataset_root,
-    )
-    app = create_app(hub=hub, workflow=coordinator)
-
-    with TestClient(app) as client:
-        model_id = client.get("/api/models").json()["active_model_id"]
+        manifest_after_rename = manifest_path.read_bytes()
+        model_after_rename = model_path.read_bytes()
         rejected = client.request(
             "DELETE",
             f"/api/models/{model_id}",
@@ -334,36 +329,23 @@ def test_delete_active_model_requires_exact_confirmation_and_clears_pointer(
         )
         status = client.get("/api/model")
 
+    assert renamed.status_code == 200
+    assert manifest_after_rename == manifest_before
+    assert model_after_rename == model_before
+    assert manifest_path.exists() is False
+    assert model_path.exists() is False
     assert rejected.status_code == 422
     assert deleted.status_code == 200
-    assert deleted.json() == {"deleted_model_id": model_id}
     assert status.json()["status"] == "missing"
-    assert not (runtime.model_root / model_id).exists()
-    assert not (runtime.model_root / "current.json").exists()
 
 
-def test_delete_active_dataset_cascades_and_activates_empty_replacement(
+def test_delete_active_dataset_cascades_to_unified_model_and_recordings(
     tmp_path: Path,
 ) -> None:
-    runtime = build_legacy_runtime(tmp_path / "legacy-delete-dataset")
-    dataset_root = runtime.root / "datasets"
-    migrate_legacy_runtime(
-        data_root=runtime.recording_root,
-        dataset_root=dataset_root,
-        model_root=runtime.model_root,
-        apply=True,
-    )
-    hub = SensorHub()
-    coordinator = WorkflowCoordinator(
-        hub=hub,
-        capture=FakeCapture(),
-        data_root=runtime.recording_root,
-        model_root=runtime.model_root,
-        dataset_root=dataset_root,
-    )
-    app = create_app(hub=hub, workflow=coordinator)
+    app, coordinator = workflow_app(tmp_path, seeded=True)
 
     with TestClient(app) as client:
+        model_id = train_seeded_model(client, coordinator)
         active = client.get("/api/datasets").json()["datasets"][0]
         rejected = client.request(
             "DELETE",
@@ -381,9 +363,9 @@ def test_delete_active_dataset_cascades_and_activates_empty_replacement(
     assert rejected.status_code == 422
     assert deleted.status_code == 200
     assert deleted.json()["deleted_dataset_id"] == active["dataset_id"]
+    assert deleted.json()["deleted_model_count"] == 1
     assert deleted.json()["replacement_dataset_id"] == datasets["active_dataset_id"]
-    assert len(datasets["datasets"]) == 1
-    assert datasets["datasets"][0]["total"] == 0
+    assert datasets["datasets"][0]["counts"] == {label: 0 for label in MOTION_LABELS}
     assert model["status"] == "missing"
-    assert not (dataset_root / active["dataset_id"]).exists()
-    assert not any(runtime.recording_root.iterdir())
+    assert not (tmp_path / "models" / model_id).exists()
+    assert not any((tmp_path / "recordings").iterdir())

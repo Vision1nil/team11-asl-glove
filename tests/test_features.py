@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -11,13 +12,14 @@ from asl_glove.features import (
     extract_window_features,
 )
 from asl_glove.protocol import SensorPacket
-from asl_glove.recordings import Recording
+from asl_glove.recordings import Recording, load_recording
 
 PROFILE = CalibrationProfile.from_references(
     straight=(0, 4095, 0, 4095, 0),
     bent=(4000, 95, 4000, 95, 4000),
     minimum_span=100,
 )
+V1_RECORDING_FIXTURE = Path(__file__).parent / "fixtures" / "v1_recording"
 
 
 def make_recording(
@@ -42,6 +44,43 @@ def make_recording(
         calibration_id=calibration_id or PROFILE.calibration_id,
         started_at=datetime(2026, 7, 16, 20, 0, tzinfo=UTC),
         packets=packets,
+    )
+
+
+def test_golden_v1_recording_freezes_static_feature_names_and_values() -> None:
+    recording = load_recording(V1_RECORDING_FIXTURE)
+
+    result = extract_recording_features(recording, LEAN_FULL_RANGE_ADC_PROFILE)
+
+    assert FEATURE_NAMES == (
+        "thumb_median",
+        "thumb_std",
+        "index_median",
+        "index_std",
+        "middle_median",
+        "middle_std",
+        "ring_median",
+        "ring_std",
+        "pinky_median",
+        "pinky_std",
+    )
+    assert result.feature_schema_version == 1
+    assert result.recording_id == "v1_recording"
+    assert result.session_id == "session-golden"
+    assert result.label == "A"
+    assert result.calibration_id == "85500886ceb222ed"
+    assert result.sample_count == 20
+    assert result.values == (
+        0.24774114774114775,
+        0.0014081273009366063,
+        0.4954822954822955,
+        0.0028162546018732125,
+        0.729059829059829,
+        0.0014081273009366002,
+        0.9697191697191697,
+        0.0028162546018732004,
+        0.13272283272283272,
+        0.004224381902809818,
     )
 
 

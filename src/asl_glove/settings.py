@@ -24,6 +24,7 @@ CAPTION_MIN_SPEECH_MS = 160
 CAPTION_SOFT_SILENCE_MS = 200
 LCD_ROTATIONS = frozenset({90, 270})
 _SYMBOLIC_PIN_PATTERN = re.compile(r"[A-Z][A-Z0-9_]*\Z")
+_SAFE_SLUG_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 
 
 class SettingsError(ValueError):
@@ -136,6 +137,128 @@ def _required_absolute_path(name: str, value: object | None) -> Path:
     return path
 
 
+def _optional_absolute_path_pair(
+    first_name: str,
+    first_value: object | None,
+    second_name: str,
+    second_value: object | None,
+) -> tuple[Path | None, Path | None]:
+    first_text = _text(first_value)
+    second_text = _text(second_value)
+    if bool(first_text) != bool(second_text):
+        raise SettingsError(f"{first_name} and {second_name} must be configured together")
+    if not first_text:
+        return None, None
+    return (
+        _required_absolute_path(first_name, first_text),
+        _required_absolute_path(second_name, second_text),
+    )
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    try:
+        normalized_first = first.resolve(strict=False)
+        normalized_second = second.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise SettingsError(f"Could not normalize storage roots: {exc}") from exc
+    return (
+        normalized_first == normalized_second
+        or normalized_first.is_relative_to(normalized_second)
+        or normalized_second.is_relative_to(normalized_first)
+    )
+
+
+def _validate_motion_root_isolation(
+    *,
+    static_roots: tuple[Path, ...],
+    motion_data_root: Path | None,
+    motion_model_root: Path | None,
+) -> None:
+    if motion_data_root is None or motion_model_root is None:
+        return
+    if _paths_overlap(motion_data_root, motion_model_root) or any(
+        _paths_overlap(motion_root, static_root)
+        for motion_root in (motion_data_root, motion_model_root)
+        for static_root in static_roots
+    ):
+        raise SettingsError(
+            "Motion storage roots must not overlap static storage roots or each other"
+        )
+
+
+def _optional_unified_settings(
+    values: Mapping[str, object],
+) -> tuple[Path | None, Path | None, Path | None, str | None]:
+    root_names = (
+        "UNIFIED_DATA_ROOT",
+        "UNIFIED_DATASET_ROOT",
+        "UNIFIED_MODEL_ROOT",
+    )
+    root_texts = tuple(_text(values.get(name)) for name in root_names)
+    raw_imu_profile_id = values.get("IMU_PROFILE_ID")
+    imu_profile_id = raw_imu_profile_id.strip() if isinstance(raw_imu_profile_id, str) else ""
+    imu_profile_configured = raw_imu_profile_id is not None and (
+        not isinstance(raw_imu_profile_id, str) or bool(imu_profile_id)
+    )
+    configured = (
+        *(bool(value) for value in root_texts),
+        imu_profile_configured,
+    )
+
+    if not any(configured):
+        return None, None, None, None
+    if not all(configured):
+        raise SettingsError(
+            "UNIFIED_DATA_ROOT, UNIFIED_DATASET_ROOT, UNIFIED_MODEL_ROOT, and "
+            "IMU_PROFILE_ID must be configured together"
+        )
+    if (
+        not isinstance(raw_imu_profile_id, str)
+        or raw_imu_profile_id != imu_profile_id
+        or (_SAFE_SLUG_PATTERN.fullmatch(imu_profile_id) is None)
+    ):
+        raise SettingsError(
+            "IMU_PROFILE_ID must be a 1-64 character slug using only letters, "
+            "numbers, underscores, and hyphens"
+        )
+
+    unified_data_root, unified_dataset_root, unified_model_root = tuple(
+        _required_absolute_path(name, value)
+        for name, value in zip(root_names, root_texts, strict=True)
+    )
+    return (
+        unified_data_root,
+        unified_dataset_root,
+        unified_model_root,
+        imu_profile_id,
+    )
+
+
+def _validate_unified_root_isolation(
+    *,
+    legacy_roots: tuple[Path, ...],
+    unified_roots: tuple[Path | None, Path | None, Path | None],
+) -> None:
+    if any(root is None for root in unified_roots):
+        return
+
+    configured_unified_roots = tuple(root for root in unified_roots if root is not None)
+    unified_roots_overlap = any(
+        _paths_overlap(root, other_root)
+        for index, root in enumerate(configured_unified_roots)
+        for other_root in configured_unified_roots[index + 1 :]
+    )
+    legacy_roots_overlap = any(
+        _paths_overlap(unified_root, legacy_root)
+        for unified_root in configured_unified_roots
+        for legacy_root in legacy_roots
+    )
+    if unified_roots_overlap or legacy_roots_overlap:
+        raise SettingsError(
+            "Unified storage roots must not overlap legacy storage roots or each other"
+        )
+
+
 def _parse_flex_pins(values: Mapping[str, object]) -> tuple[int, int, int, int, int] | None:
     raw = tuple(_text(values.get(name)) for name in FLEX_PIN_NAMES)
     configured = tuple(bool(value) for value in raw)
@@ -165,6 +288,12 @@ class Settings:
     data_root: Path
     dataset_root: Path
     model_root: Path
+    motion_data_root: Path | None = None
+    motion_model_root: Path | None = None
+    unified_data_root: Path | None = None
+    unified_dataset_root: Path | None = None
+    unified_model_root: Path | None = None
+    imu_profile_id: str | None = None
     sensor_source: str = "serial"
     serial_port: str | None = None
     serial_baud: int = 115200
@@ -207,6 +336,37 @@ class Settings:
             _required_absolute_path("DATASET_ROOT", raw_dataset_root)
             if raw_dataset_root
             else data_root.parent / "datasets"
+        )
+        model_root = _required_absolute_path("MODEL_ROOT", values.get("MODEL_ROOT"))
+        motion_data_root, motion_model_root = _optional_absolute_path_pair(
+            "MOTION_DATA_ROOT",
+            values.get("MOTION_DATA_ROOT"),
+            "MOTION_MODEL_ROOT",
+            values.get("MOTION_MODEL_ROOT"),
+        )
+        _validate_motion_root_isolation(
+            static_roots=(data_root, dataset_root, model_root),
+            motion_data_root=motion_data_root,
+            motion_model_root=motion_model_root,
+        )
+        (
+            unified_data_root,
+            unified_dataset_root,
+            unified_model_root,
+            imu_profile_id,
+        ) = _optional_unified_settings(values)
+        _validate_unified_root_isolation(
+            legacy_roots=(
+                data_root,
+                dataset_root,
+                model_root,
+                *(root for root in (motion_data_root, motion_model_root) if root is not None),
+            ),
+            unified_roots=(
+                unified_data_root,
+                unified_dataset_root,
+                unified_model_root,
+            ),
         )
 
         caption_delay = _text(values.get("CAPTION_DELAY")) or "low"
@@ -261,7 +421,13 @@ class Settings:
         return cls(
             data_root=data_root,
             dataset_root=dataset_root,
-            model_root=_required_absolute_path("MODEL_ROOT", values.get("MODEL_ROOT")),
+            model_root=model_root,
+            motion_data_root=motion_data_root,
+            motion_model_root=motion_model_root,
+            unified_data_root=unified_data_root,
+            unified_dataset_root=unified_dataset_root,
+            unified_model_root=unified_model_root,
+            imu_profile_id=imu_profile_id,
             sensor_source=source,
             serial_port=_text(values.get("SERIAL_PORT")) or None,
             serial_baud=_positive_int("SERIAL_BAUD", values.get("SERIAL_BAUD"), 115200),

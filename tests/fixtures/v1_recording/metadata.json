@@ -1,0 +1,20 @@
+{
+  "boot_id": 305419896,
+  "calibration_id": "85500886ceb222ed",
+  "channels": [
+    "thumb",
+    "index",
+    "middle",
+    "ring",
+    "pinky"
+  ],
+  "duration_ms": 2900,
+  "first_sequence": 100,
+  "label": "A",
+  "last_sequence": 129,
+  "recording_id": "v1_recording",
+  "recording_schema_version": 1,
+  "sample_count": 30,
+  "session_id": "session-golden",
+  "started_at": "2026-07-17T12:00:00+00:00"
+}

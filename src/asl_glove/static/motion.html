@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light" />
+    <title>Team 11 / Wrist Motion Desk</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script src="/static/workflow.js" defer></script>
+    <script src="/static/motion.js" defer></script>
+  </head>
+  <body class="workflow-page motion-page">
+    <a class="skip-link" href="#main-content">Skip to wrist-motion values</a>
+    <header class="masthead workflow-masthead">
+      <div class="identity-block">
+        <p class="eyebrow">TEAM 11 · SCHEMA V2</p>
+        <h1>Wrist motion</h1>
+      </div>
+      <nav class="workflow-nav" aria-label="Primary">
+        <a href="/">Signal</a>
+        <a href="/train">Train</a>
+        <a href="/predict">Predict</a>
+        <a href="/motion" aria-current="page">Motion</a>
+        <a href="/captions">Captions</a>
+      </nav>
+      <div class="connection-block workflow-connection">
+        <span class="status-marker" id="motion-connection-marker" data-state="offline"></span>
+        <div>
+          <strong id="motion-connection-status">Sensor not connected</strong>
+          <span id="motion-source-mode">SERIAL / REAL</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="motion-instrument" id="main-content">
+      <section class="motion-values" aria-labelledby="motion-values-title">
+        <div class="motion-values-heading">
+          <div>
+            <p class="section-index">LIVE TELEMETRY</p>
+            <h2 id="motion-values-title">Wrist motion values</h2>
+          </div>
+          <p class="quiet-status">Values appear only from a fresh, real schema-v2 sensor stream.</p>
+        </div>
+        <div class="motion-table-wrap" tabindex="0">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Sensor axis</th>
+                <th scope="col">Angular velocity (deg/s)</th>
+                <th scope="col">Relative angle (deg)</th>
+                <th scope="col">Acceleration (g)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">X</th>
+                <td id="motion-gyro-x">—</td>
+                <td id="motion-angle-x">—</td>
+                <td id="motion-accel-x">—</td>
+              </tr>
+              <tr>
+                <th scope="row">Y</th>
+                <td id="motion-gyro-y">—</td>
+                <td id="motion-angle-y">—</td>
+                <td id="motion-accel-y">—</td>
+              </tr>
+              <tr>
+                <th scope="row">Z</th>
+                <td id="motion-gyro-z">—</td>
+                <td id="motion-angle-z">—</td>
+                <td id="motion-accel-z">—</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <footer class="page-footer">
+      <span>R4 LOCAL INSTRUMENT</span>
+      <span id="motion-link-status">Connecting to the dashboard service</span>
+    </footer>
+  </body>
+</html>

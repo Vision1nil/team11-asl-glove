@@ -29,12 +29,17 @@ from asl_glove.captions import (
     CaptionDisplayOutput,
     CaptionSession,
 )
+from asl_glove.capture import CaptureController
+from asl_glove.features import LEAN_FULL_RANGE_ADC_PROFILE
 from asl_glove.hub import SensorHub
 from asl_glove.lcd import CaptionDisplayWorker, DisplaySink, create_display_sink
 from asl_glove.openai_transcription import OpenAITranscriptionSession
+from asl_glove.packet_feed import PacketFeed
+from asl_glove.protocol import MOTION_SCHEMA_VERSION
 from asl_glove.settings import Settings, load_env_file
-from asl_glove.sources import create_sensor_source
+from asl_glove.sources import SerialSensorSource, create_sensor_source
 from asl_glove.web import create_app
+from asl_glove.workflows import WorkflowCoordinator
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,13 +231,33 @@ def build_application(
         factories=caption_factories,
         cleanup_budgets=caption_cleanup_budgets,
     )
+    packet_feed: PacketFeed | None = None
+    workflow: WorkflowCoordinator | None = None
+    if isinstance(source, SerialSensorSource) and settings.unified_data_root is not None:
+        assert settings.unified_dataset_root is not None
+        assert settings.unified_model_root is not None
+        assert settings.imu_profile_id is not None
+        packet_feed = PacketFeed()
+        workflow = WorkflowCoordinator(
+            hub=hub,
+            capture=CaptureController(
+                packet_feed,
+                hub,
+                required_schema_version=MOTION_SCHEMA_VERSION,
+                motion_preparer=source,
+            ),
+            data_root=settings.unified_data_root,
+            dataset_root=settings.unified_dataset_root,
+            model_root=settings.unified_model_root,
+            profile=LEAN_FULL_RANGE_ADC_PROFILE,
+            imu_profile_id=settings.imu_profile_id,
+        )
     app = create_app(
         hub=hub,
         source=source,
+        packet_feed=packet_feed,
+        workflow=workflow,
         caption_controller=caption_controller,
-        data_root=settings.data_root,
-        model_root=settings.model_root,
-        dataset_root=settings.dataset_root,
     )
     app.state.settings = settings
     return app

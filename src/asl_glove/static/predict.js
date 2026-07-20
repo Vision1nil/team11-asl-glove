@@ -1,7 +1,17 @@
 "use strict";
 
 const dashboard = window.GloveDashboard;
-const { objectValue, percent, phaseLabel, requestJson, sourceSummary, text, workflowSummary } = dashboard;
+const {
+  UNIFIED_LABELS,
+  captureReadiness,
+  objectValue,
+  percent,
+  phaseLabel,
+  requestJson,
+  sourceSummary,
+  text,
+  workflowSummary,
+} = dashboard;
 
 const elements = {
   connectionMarker: document.querySelector("#predict-connection-marker"),
@@ -21,6 +31,9 @@ const elements = {
   probabilityA: document.querySelector("#probability-a"),
   probabilityB: document.querySelector("#probability-b"),
   probabilityC: document.querySelector("#probability-c"),
+  probabilityMilk: document.querySelector("#probability-milk"),
+  probabilityNeutral: document.querySelector("#probability-neutral"),
+  probabilityOther: document.querySelector("#probability-other"),
   error: document.querySelector("#prediction-error"),
   linkStatus: document.querySelector("#predict-link-status"),
   modelSelector: document.querySelector("#prediction-model-selector"),
@@ -32,6 +45,15 @@ const elements = {
 let latestState = {};
 let requestPending = false;
 let savedModels = [];
+
+const probabilityElements = {
+  A: elements.probabilityA,
+  B: elements.probabilityB,
+  C: elements.probabilityC,
+  MILK: elements.probabilityMilk,
+  NEUTRAL: elements.probabilityNeutral,
+  OTHER: elements.probabilityOther,
+};
 
 function setError(message = "") {
   elements.error.hidden = !message;
@@ -60,7 +82,20 @@ function probabilityMap(prediction) {
   return {};
 }
 
-function renderPrediction(state, workflow) {
+function clearPrediction() {
+  text(elements.result, null);
+  delete elements.result.dataset.result;
+  text(elements.confidence, null);
+  UNIFIED_LABELS.forEach((label) => {
+    text(probabilityElements[label], null);
+  });
+}
+
+function renderPrediction(state, workflow, ready) {
+  clearPrediction();
+  if (!ready || workflow.active) {
+    return;
+  }
   const prediction = objectValue(state.prediction);
   const resultPayload = objectValue(workflow.result);
   const result = prediction.label || prediction.result || prediction.confirmed || resultPayload.label || resultPayload.result;
@@ -73,45 +108,67 @@ function renderPrediction(state, workflow) {
     elements.result.dataset.result = normalized;
   }
   text(elements.confidence, percent(confidence));
-  text(elements.probabilityA, percent(probabilities.A));
-  text(elements.probabilityB, percent(probabilities.B));
-  text(elements.probabilityC, percent(probabilities.C));
+  UNIFIED_LABELS.forEach((label) => {
+    text(probabilityElements[label], percent(probabilities[label]));
+  });
 }
 
 function render(state) {
   latestState = objectValue(state);
+  const readiness = captureReadiness(latestState);
   const source = sourceSummary(latestState);
   const workflow = workflowSummary(latestState);
   const model = modelSummary(latestState);
 
-  elements.connectionMarker.dataset.state = source.live ? "live" : latestState.source?.connected ? "attention" : "offline";
+  elements.connectionMarker.dataset.state = readiness.ready
+    ? "live"
+    : latestState.source?.connected
+      ? "attention"
+      : "offline";
   text(elements.connectionStatus, source.status);
   text(elements.sourceMode, source.mode);
   elements.demoWarning.hidden = !source.simulated;
 
   text(elements.modelStatus, model.message);
-  text(elements.modelDetail, model.id ? `Model ${model.id}` : "Train A, B, and C before predicting.");
-  text(elements.phase, phaseLabel(workflow.phase));
-  text(elements.countdown, dashboard.countdownLabel(workflow));
+  text(
+    elements.modelDetail,
+    model.id ? `Model ${model.id}` : "Train all six labels before predicting.",
+  );
+  text(
+    elements.phase,
+    readiness.ready ? phaseLabel(workflow.phase) : "Unavailable",
+  );
+  text(
+    elements.countdown,
+    readiness.ready ? dashboard.countdownLabel(workflow) : null,
+  );
 
-  const samples = Math.min(workflow.totalSamples, workflow.sampleCount);
+  const samples = readiness.ready
+    ? Math.min(workflow.totalSamples, workflow.sampleCount)
+    : 0;
   elements.progress.max = workflow.totalSamples;
   elements.progress.value = samples;
   elements.progress.textContent = `${samples} of ${workflow.totalSamples} samples`;
   text(elements.samples, `${samples} / ${workflow.totalSamples} samples`);
-  renderPrediction(latestState, workflow);
+  renderPrediction(latestState, workflow, readiness.ready && model.ready);
 
   const busy = workflow.active || requestPending;
-  elements.button.disabled = busy || !source.live || !model.ready;
+  elements.button.disabled = busy || !readiness.ready || !model.ready;
   const selected = savedModels.find((item) => item.model_id === elements.modelSelector.value);
   elements.modelSelector.disabled = busy || savedModels.length === 0;
   elements.useModel.disabled =
-    busy || !selected || selected.active || !selected.activation_allowed;
+    busy ||
+    !readiness.ready ||
+    !selected ||
+    selected.active ||
+    !selected.activation_allowed;
   elements.refreshModels.disabled = busy;
-  if (busy) text(elements.readiness, phaseLabel(workflow.phase));
-  else if (!source.live) text(elements.readiness, "Connect the ESP32 sensor stream");
+  if (!readiness.workflowAvailable) text(elements.readiness, "Unified workflow unavailable");
+  else if (!readiness.sourceReady) text(elements.readiness, "Connect the real ESP32 sensor stream");
+  else if (!readiness.schemaReady) text(elements.readiness, "Schema v2 firmware required");
+  else if (busy) text(elements.readiness, phaseLabel(workflow.phase));
   else if (!model.ready) text(elements.readiness, "Train a model before predicting");
-  else text(elements.readiness, "Ready for a steady hold");
+  else text(elements.readiness, "Ready to reset and perform a gesture");
 
   if (workflow.status === "error" || workflow.error_code) {
     setError(workflow.message || "Prediction stopped. Check the glove connection and try again.");
@@ -154,6 +211,7 @@ async function loadSavedModels() {
 }
 
 async function activateSelectedModel() {
+  if (!captureReadiness(latestState).ready) return;
   const selected = savedModels.find(
     (model) => model.model_id === elements.modelSelector.value,
   );
@@ -179,6 +237,12 @@ async function activateSelectedModel() {
 }
 
 async function predictGesture() {
+  if (
+    !captureReadiness(latestState).ready ||
+    !modelSummary(latestState).ready
+  ) {
+    return;
+  }
   setError();
   requestPending = true;
   render(latestState);
@@ -199,6 +263,7 @@ elements.refreshModels.addEventListener("click", loadSavedModels);
 dashboard.subscribe(render, ({ link, message }) => {
   text(elements.linkStatus, message);
   document.body.dataset.dashboardLink = link;
+  if (link !== "connected") render({});
 });
 render({});
 dashboard.connect();

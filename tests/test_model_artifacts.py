@@ -5,79 +5,104 @@ import io
 import json
 import os
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 import joblib
+import numpy as np
 import pytest
-from legacy_runtime_fixtures import (
-    build_legacy_runtime,
-    load_legacy_expectations,
-    mutate_referenced_recording,
-    remove_referenced_recording,
+from motion_fixtures import (
+    TEST_CALIBRATION,
+    TEST_IMU_PROFILE_ID,
+    save_motion_classes,
 )
 from sklearn.ensemble import RandomForestClassifier
 
 import asl_glove.model_artifacts as artifacts_module
-from asl_glove.dataset import DatasetCatalog, DatasetIssue, scan_dataset
-from asl_glove.features import FEATURE_NAMES, LEAN_FULL_RANGE_ADC_PROFILE
-from asl_glove.lean import ALLOWED_LABELS, REQUIRED_SAMPLES
+from asl_glove.dataset_registry import DatasetMetadata, DatasetRevision, LoadedDataset
 from asl_glove.model_artifacts import (
     MODEL_ARTIFACT_SCHEMA_VERSION,
     ModelActivationGate,
     ModelArtifactError,
-    inspect_current_model,
-    load_current_model,
-    publish_model,
 )
-from asl_glove.modeling import (
+from asl_glove.model_artifacts import (
+    inspect_current_model as _inspect_current_model,
+)
+from asl_glove.model_artifacts import (
+    load_current_model as _load_current_model,
+)
+from asl_glove.model_artifacts import (
+    publish_model as _publish_model,
+)
+from asl_glove.motion import MOTION_FEATURE_COUNT, MOTION_LABELS
+from asl_glove.motion_dataset import MotionDatasetCatalog, MotionDatasetIssue
+from asl_glove.motion_features import (
+    MOTION_FEATURE_NAMES,
+    MOTION_FEATURE_SCHEMA_NAME,
+    MOTION_FEATURE_SCHEMA_VERSION,
+)
+from asl_glove.motion_modeling import (
     PREDICTION_CONFIDENCE_THRESHOLD,
-    TrainingResult,
-    predict_window,
-    train_model,
+    MotionTrainingResult,
+    train_motion_model,
 )
-from asl_glove.protocol import SensorPacket
-from asl_glove.recordings import Recording, save_recording
+
+DATASET_ID = "dataset-unified"
+DATASET_REVISION_ID = "revision-000001-000000000000"
 
 
-def packets(offset: int) -> tuple[SensorPacket, ...]:
-    return tuple(
-        SensorPacket(
-            schema_version=1,
-            boot_id=9,
-            sequence=index,
-            timestamp_ms=index * 100,
-            flex=tuple(250 + channel * 250 + offset + index for channel in range(5)),
-        )
-        for index in range(REQUIRED_SAMPLES)
+def publish_model(result: MotionTrainingResult, root: Path, **kwargs: object):
+    return _publish_model(
+        result,
+        root,
+        dataset_id=DATASET_ID,
+        dataset_revision_id=DATASET_REVISION_ID,
+        **kwargs,
+    )
+
+
+def load_current_model(
+    root: Path,
+    catalog: MotionDatasetCatalog,
+    profile: object,
+):
+    return _load_current_model(
+        root,
+        catalog,
+        profile,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
+        dataset_id=DATASET_ID,
+        dataset_revision_id=DATASET_REVISION_ID,
+    )
+
+
+def inspect_current_model(
+    root: Path,
+    catalog: MotionDatasetCatalog,
+    profile: object,
+):
+    return _inspect_current_model(
+        root,
+        catalog,
+        profile,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
+        dataset_id=DATASET_ID,
+        dataset_revision_id=DATASET_REVISION_ID,
     )
 
 
 @pytest.fixture(scope="module")
 def trained(
     tmp_path_factory: pytest.TempPathFactory,
-) -> tuple[DatasetCatalog, TrainingResult]:
+) -> tuple[MotionDatasetCatalog, MotionTrainingResult]:
     root = tmp_path_factory.mktemp("artifact-dataset")
-    offsets = {"A": 0, "B": 900, "C": 1800}
-    for label in ALLOWED_LABELS:
-        for index in range(5):
-            save_recording(
-                Recording(
-                    recording_id=f"{label.lower()}-{index:02d}",
-                    session_id=f"session-{label.lower()}",
-                    label=label,
-                    calibration_id=LEAN_FULL_RANGE_ADC_PROFILE.calibration_id,
-                    started_at=datetime(2026, 7, 16, 20, index, tzinfo=UTC),
-                    packets=packets(offsets[label] + index * 5),
-                ),
-                root,
-            )
-    catalog = scan_dataset(root)
-    return catalog, train_model(catalog)
+    catalog = save_motion_classes(root)
+    return catalog, train_motion_model(catalog)
 
 
 def publish(
-    result: TrainingResult,
+    result: MotionTrainingResult,
     root: Path,
     *,
     model_id: str = "model-001",
@@ -122,9 +147,40 @@ def replace_model_bytes(root: Path, model_id: str, value: object) -> None:
     rewrite_manifest(root, model_id, update)
 
 
+def registry_revision(result: MotionTrainingResult) -> LoadedDataset:
+    created_at = datetime(2026, 7, 16, 20, 0, tzinfo=UTC)
+    counts = tuple(
+        sum(item.recording.label == label for item in (*result.split.train, *result.split.holdout))
+        for label in MOTION_LABELS
+    )
+    return LoadedDataset(
+        metadata=DatasetMetadata(
+            dataset_id=DATASET_ID,
+            display_name="Unified flex + gyro",
+            created_at=created_at,
+            source="live_glove",
+            labels=MOTION_LABELS,
+            calibration_id=result.calibration_id,
+            imu_profile_id=result.imu_profile_id,
+            feature_schema_name=MOTION_FEATURE_SCHEMA_NAME,
+            feature_schema_version=MOTION_FEATURE_SCHEMA_VERSION,
+        ),
+        revision=DatasetRevision(
+            dataset_id=DATASET_ID,
+            revision_id=DATASET_REVISION_ID,
+            parent_revision_id=None,
+            created_at=created_at,
+            recording_ids=result.all_recording_ids,
+            counts=counts,
+            data_fingerprint=result.dataset_fingerprint,
+            revision_sha256="0" * 64,
+        ),
+    )
+
+
 def test_publication_layout_manifest_and_hashes_are_complete(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
 ) -> None:
     catalog, result = trained
 
@@ -141,28 +197,68 @@ def test_publication_layout_manifest_and_hashes_are_complete(
     model_bytes = (tmp_path / "model-001" / "model.joblib").read_bytes()
     payload = json.loads(manifest_bytes)
     assert pointer == {
-        "artifact_schema_version": 1,
+        "artifact_schema_version": 2,
         "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
         "model_id": "model-001",
     }
-    assert payload["artifact_schema_version"] == 1
+    assert payload["artifact_schema_version"] == 2
     assert payload["model_sha256"] == hashlib.sha256(model_bytes).hexdigest()
-    assert payload["labels"] == list(ALLOWED_LABELS)
-    assert payload["feature_names"] == list(FEATURE_NAMES)
-    assert payload["calibration_id"] == LEAN_FULL_RANGE_ADC_PROFILE.calibration_id
+    assert payload["labels"] == list(MOTION_LABELS)
+    assert payload["feature_schema_name"] == MOTION_FEATURE_SCHEMA_NAME
+    assert payload["feature_schema_version"] == MOTION_FEATURE_SCHEMA_VERSION
+    assert payload["feature_names"] == list(MOTION_FEATURE_NAMES)
+    assert len(payload["feature_names"]) == MOTION_FEATURE_COUNT == 330
+    assert all("accel" not in name for name in payload["feature_names"])
+    assert payload["calibration_id"] == TEST_CALIBRATION.calibration_id
+    assert payload["imu_profile_id"] == TEST_IMU_PROFILE_ID
     assert payload["prediction_confidence_threshold"] == PREDICTION_CONFIDENCE_THRESHOLD
     assert payload["dataset"]["fingerprint"] == catalog.fingerprint
-    assert payload["dataset"]["counts"] == {"A": 5, "B": 5, "C": 5}
+    assert payload["dataset"]["dataset_id"] == DATASET_ID
+    assert payload["dataset"]["revision_id"] == DATASET_REVISION_ID
+    assert payload["dataset"]["counts"] == {label: 5 for label in MOTION_LABELS}
     assert payload["dataset"]["recording_ids"] == list(result.all_recording_ids)
-    assert len(payload["split"]["holdout_ids"]) == 6
-    assert len(payload["split"]["train_ids"]) == 9
-    assert payload["metrics"]["labels"] == list(ALLOWED_LABELS)
+    assert len(payload["split"]["holdout_ids"]) == 12
+    assert len(payload["split"]["train_ids"]) == 18
+    assert payload["metrics"]["labels"] == list(MOTION_LABELS)
+    assert payload["metrics"]["metrics_schema_version"] == 2
+    assert len(payload["metrics"]["per_class"]) == 6
+    assert [len(row) for row in payload["metrics"]["confusion_matrix"]] == [6] * 6
     assert set(payload["runtime"]) == {"joblib", "numpy", "python", "scikit_learn"}
+
+
+@pytest.mark.parametrize(
+    ("dataset_id", "revision_id"),
+    [
+        (None, DATASET_REVISION_ID),
+        (DATASET_ID, None),
+        (DATASET_ID, "not-a-dataset-revision"),
+    ],
+)
+def test_publication_rejects_invalid_dataset_identity_without_creating_a_root(
+    tmp_path: Path,
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
+    dataset_id: object,
+    revision_id: object,
+) -> None:
+    _, result = trained
+    model_root = tmp_path / "models"
+
+    with pytest.raises(ModelArtifactError) as invalid:
+        _publish_model(
+            result,
+            model_root,
+            dataset_id=dataset_id,
+            dataset_revision_id=revision_id,
+            model_id="model-001",
+        )
+
+    assert invalid.value.code == "model_incompatible"
+    assert not model_root.exists()
 
 
 def test_custom_display_name_is_mutable_without_changing_model_artifact(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
 ) -> None:
     _, result = trained
 
@@ -206,7 +302,7 @@ def test_model_display_name_rejects_blank_and_control_text(tmp_path: Path) -> No
 
 def test_ready_status_is_inspectable_without_unpickling(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     catalog, result = trained
@@ -217,7 +313,7 @@ def test_ready_status_is_inspectable_without_unpickling(
         lambda value: pytest.fail("metadata inspection must not unpickle a model"),
     )
 
-    status = inspect_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+    status = inspect_current_model(tmp_path, catalog, TEST_CALIBRATION)
 
     assert status.status == "ready"
     assert status.code == "model_ready"
@@ -228,7 +324,7 @@ def test_ready_status_is_inspectable_without_unpickling(
 
 def test_strict_load_verifies_bytes_then_uses_one_in_memory_buffer(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     catalog, result = trained
@@ -242,7 +338,7 @@ def test_strict_load_verifies_bytes_then_uses_one_in_memory_buffer(
 
     monkeypatch.setattr(artifacts_module.joblib, "load", tracking_load)
 
-    loaded = load_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+    loaded = load_current_model(tmp_path, catalog, TEST_CALIBRATION)
 
     assert type(loaded.model) is RandomForestClassifier
     assert len(received) == 1
@@ -252,15 +348,15 @@ def test_strict_load_verifies_bytes_then_uses_one_in_memory_buffer(
 @pytest.mark.parametrize("dirty", [False, True])
 def test_stale_or_dirty_dataset_blocks_before_joblib_load(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     monkeypatch: pytest.MonkeyPatch,
     dirty: bool,
 ) -> None:
     catalog, result = trained
     publish(result, tmp_path)
-    changed = DatasetCatalog(
-        recordings=catalog.recordings,
-        issues=(DatasetIssue("bad", "invalid_recording", "broken"),) if dirty else (),
+    changed = replace(
+        catalog,
+        issues=(MotionDatasetIssue("bad", "invalid_recording", "broken"),) if dirty else (),
         fingerprint=catalog.fingerprint if dirty else "0" * 64,
     )
     monkeypatch.setattr(
@@ -270,32 +366,31 @@ def test_stale_or_dirty_dataset_blocks_before_joblib_load(
     )
 
     with pytest.raises(ModelArtifactError) as blocked:
-        load_current_model(tmp_path, changed, LEAN_FULL_RANGE_ADC_PROFILE)
+        load_current_model(tmp_path, changed, TEST_CALIBRATION)
 
     assert blocked.value.code == ("dataset_issues" if dirty else "model_stale")
 
 
 def test_exact_recording_ids_are_part_of_staleness_check(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
 ) -> None:
     catalog, result = trained
     publish(result, tmp_path)
-    changed = DatasetCatalog(
+    changed = replace(
+        catalog,
         recordings=catalog.recordings[:-1],
-        issues=(),
-        fingerprint=catalog.fingerprint,
     )
 
     with pytest.raises(ModelArtifactError) as stale:
-        load_current_model(tmp_path, changed, LEAN_FULL_RANGE_ADC_PROFILE)
+        load_current_model(tmp_path, changed, TEST_CALIBRATION)
     assert stale.value.code == "model_stale"
 
 
 @pytest.mark.parametrize("target", ["manifest", "model"])
 def test_hash_tampering_blocks_before_unpickling(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     monkeypatch: pytest.MonkeyPatch,
     target: str,
 ) -> None:
@@ -310,7 +405,7 @@ def test_hash_tampering_blocks_before_unpickling(
     )
 
     with pytest.raises(ModelArtifactError) as invalid:
-        load_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+        load_current_model(tmp_path, catalog, TEST_CALIBRATION)
     assert invalid.value.code == "model_incompatible"
 
 
@@ -320,14 +415,16 @@ def test_hash_tampering_blocks_before_unpickling(
         ("artifact_schema_version", True),
         ("labels", ["C", "B", "A"]),
         ("feature_names", ["wrong"] * 10),
+        ("feature_schema_name", "legacy-window-v1"),
         ("feature_schema_version", True),
         ("calibration_id", "wrong-calibration"),
+        ("imu_profile_id", "wrong-imu"),
         ("prediction_confidence_threshold", 0.8),
     ],
 )
 def test_manifest_contract_mismatches_block_before_unpickling(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     monkeypatch: pytest.MonkeyPatch,
     field: str,
     value: object,
@@ -342,13 +439,54 @@ def test_manifest_contract_mismatches_block_before_unpickling(
     )
 
     with pytest.raises(ModelArtifactError) as invalid:
-        load_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+        load_current_model(tmp_path, catalog, TEST_CALIBRATION)
+    assert invalid.value.code == "model_incompatible"
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    ["dataset_id", "revision_id", "metrics_schema"],
+)
+def test_nested_manifest_identity_mismatches_block_before_model_bytes(
+    tmp_path: Path,
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
+    monkeypatch: pytest.MonkeyPatch,
+    mismatch: str,
+) -> None:
+    catalog, result = trained
+    publish(result, tmp_path)
+
+    def mutate(payload: dict[str, object]) -> None:
+        if mismatch == "dataset_id":
+            payload["dataset"]["dataset_id"] = "different-dataset"
+        elif mismatch == "revision_id":
+            payload["dataset"]["revision_id"] = "revision-000002-111111111111"
+        else:
+            payload["metrics"]["metrics_schema_version"] = 1
+
+    rewrite_manifest(tmp_path, "model-001", mutate)
+    monkeypatch.setattr(
+        artifacts_module,
+        "_read_model_bytes",
+        lambda *args, **kwargs: pytest.fail(
+            "manifest identity must block before model bytes are opened"
+        ),
+    )
+    monkeypatch.setattr(
+        artifacts_module.joblib,
+        "load",
+        lambda value: pytest.fail("manifest identity must block before unpickling"),
+    )
+
+    with pytest.raises(ModelArtifactError) as invalid:
+        load_current_model(tmp_path, catalog, TEST_CALIBRATION)
+
     assert invalid.value.code == "model_incompatible"
 
 
 def test_runtime_version_mismatch_blocks_before_unpickling(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     catalog, result = trained
@@ -365,13 +503,13 @@ def test_runtime_version_mismatch_blocks_before_unpickling(
     )
 
     with pytest.raises(ModelArtifactError) as invalid:
-        load_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+        load_current_model(tmp_path, catalog, TEST_CALIBRATION)
     assert invalid.value.code == "model_incompatible"
 
 
 def test_extreme_metric_integer_is_normalized_before_unpickling(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     catalog, result = trained
@@ -388,26 +526,26 @@ def test_extreme_metric_integer_is_normalized_before_unpickling(
     )
 
     with pytest.raises(ModelArtifactError) as invalid:
-        load_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+        load_current_model(tmp_path, catalog, TEST_CALIBRATION)
     assert invalid.value.code == "model_incompatible"
 
 
 def test_deep_json_is_reported_as_incompatible_instead_of_escaping(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
 ) -> None:
     catalog, _ = trained
     nested = b'{"nested":' + b"[" * 2000 + b"0" + b"]" * 2000 + b"}"
     (tmp_path / "current.json").write_bytes(nested)
 
-    status = inspect_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+    status = inspect_current_model(tmp_path, catalog, TEST_CALIBRATION)
 
     assert (status.status, status.code) == ("incompatible", "model_incompatible")
 
 
 def test_boolean_current_pointer_schema_is_rejected_before_unpickling(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     catalog, result = trained
@@ -423,14 +561,14 @@ def test_boolean_current_pointer_schema_is_rejected_before_unpickling(
     )
 
     with pytest.raises(ModelArtifactError) as invalid:
-        load_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+        load_current_model(tmp_path, catalog, TEST_CALIBRATION)
     assert invalid.value.code == "model_incompatible"
 
 
 @pytest.mark.parametrize("replacement", [object(), RandomForestClassifier()])
 def test_loaded_estimator_internals_are_validated(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     replacement: object,
 ) -> None:
     catalog, result = trained
@@ -438,13 +576,37 @@ def test_loaded_estimator_internals_are_validated(
     replace_model_bytes(tmp_path, "model-001", replacement)
 
     with pytest.raises(ModelArtifactError) as invalid:
-        load_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+        load_current_model(tmp_path, catalog, TEST_CALIBRATION)
+    assert invalid.value.code == "model_incompatible"
+
+
+@pytest.mark.parametrize("mismatch", ["classes", "feature_count"])
+def test_loaded_estimator_requires_six_exact_classes_and_330_features(
+    tmp_path: Path,
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
+    mismatch: str,
+) -> None:
+    catalog, result = trained
+    publish(result, tmp_path)
+    feature_count = MOTION_FEATURE_COUNT
+    if mismatch == "feature_count":
+        feature_count -= 1
+    labels = (*MOTION_LABELS[:-1], "WRONG") if mismatch == "classes" else MOTION_LABELS
+    estimator = RandomForestClassifier(n_estimators=1, random_state=0).fit(
+        np.zeros((len(labels), feature_count)),
+        labels,
+    )
+    replace_model_bytes(tmp_path, "model-001", estimator)
+
+    with pytest.raises(ModelArtifactError) as invalid:
+        load_current_model(tmp_path, catalog, TEST_CALIBRATION)
+
     assert invalid.value.code == "model_incompatible"
 
 
 def test_collision_never_clobbers_existing_model_or_pointer(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
 ) -> None:
     _, result = trained
     publish(result, tmp_path)
@@ -462,7 +624,7 @@ def test_collision_never_clobbers_existing_model_or_pointer(
 
 def test_regular_files_are_opened_nonblocking(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     catalog, result = trained
@@ -475,12 +637,12 @@ def test_regular_files_are_opened_nonblocking(
 
     monkeypatch.setattr(artifacts_module.os, "open", checked_open)
 
-    load_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+    load_current_model(tmp_path, catalog, TEST_CALIBRATION)
 
 
 def test_destination_created_during_publication_race_survives_untouched(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, result = trained
@@ -504,7 +666,7 @@ def test_destination_created_during_publication_race_survives_untouched(
 
 def test_activation_guard_prevents_current_pointer_switch(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
 ) -> None:
     _, result = trained
     publish(result, tmp_path)
@@ -522,7 +684,7 @@ def test_activation_guard_prevents_current_pointer_switch(
 
 def test_activation_and_cancellation_have_one_atomic_winner(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, result = trained
@@ -574,7 +736,7 @@ def test_activation_and_cancellation_have_one_atomic_winner(
 
 def test_pointer_replace_failure_preserves_previous_current_model(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, result = trained
@@ -596,7 +758,7 @@ def test_pointer_replace_failure_preserves_previous_current_model(
 
 def test_relative_root_traversal_and_symlinks_are_rejected(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
 ) -> None:
     catalog, result = trained
     with pytest.raises(ModelArtifactError) as relative:
@@ -635,13 +797,13 @@ def test_relative_root_traversal_and_symlinks_are_rejected(
     pointer.unlink()
     pointer.symlink_to(external)
     with pytest.raises(ModelArtifactError) as symlink_pointer:
-        load_current_model(real_root, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+        load_current_model(real_root, catalog, TEST_CALIBRATION)
     assert symlink_pointer.value.code == "model_incompatible"
 
 
 def test_artifact_directory_and_model_file_symlinks_are_rejected(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
 ) -> None:
     catalog, result = trained
     source_root = tmp_path / "source"
@@ -655,7 +817,7 @@ def test_artifact_directory_and_model_file_symlinks_are_rejected(
         target_is_directory=True,
     )
     with pytest.raises(ModelArtifactError) as linked_directory:
-        load_current_model(linked_root, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+        load_current_model(linked_root, catalog, TEST_CALIBRATION)
     assert linked_directory.value.code == "model_incompatible"
 
     model_path = source_root / "model-001" / "model.joblib"
@@ -663,13 +825,13 @@ def test_artifact_directory_and_model_file_symlinks_are_rejected(
     model_path.replace(external_model)
     model_path.symlink_to(external_model)
     with pytest.raises(ModelArtifactError) as linked_file:
-        load_current_model(source_root, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+        load_current_model(source_root, catalog, TEST_CALIBRATION)
     assert linked_file.value.code == "model_incompatible"
 
 
 def test_traversal_in_current_pointer_is_an_incompatible_artifact(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
 ) -> None:
     catalog, _ = trained
     (tmp_path / "current.json").write_text(
@@ -684,13 +846,13 @@ def test_traversal_in_current_pointer_is_an_incompatible_artifact(
     )
 
     with pytest.raises(ModelArtifactError) as traversal:
-        load_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+        load_current_model(tmp_path, catalog, TEST_CALIBRATION)
     assert traversal.value.code == "model_incompatible"
 
 
 def test_manifest_holdout_must_match_the_deterministic_per_class_split(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     catalog, result = trained
@@ -710,16 +872,16 @@ def test_manifest_holdout_must_match_the_deterministic_per_class_split(
     )
 
     with pytest.raises(ModelArtifactError) as invalid:
-        load_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+        load_current_model(tmp_path, catalog, TEST_CALIBRATION)
     assert invalid.value.code == "model_incompatible"
 
 
 def test_missing_stale_and_incompatible_models_have_metadata_only_statuses(
     tmp_path: Path,
-    trained: tuple[DatasetCatalog, TrainingResult],
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
 ) -> None:
     catalog, result = trained
-    missing = inspect_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+    missing = inspect_current_model(tmp_path, catalog, TEST_CALIBRATION)
     assert (missing.status, missing.code, missing.model_id) == (
         "missing",
         "model_missing",
@@ -727,89 +889,176 @@ def test_missing_stale_and_incompatible_models_have_metadata_only_statuses(
     )
 
     publish(result, tmp_path)
-    stale_catalog = DatasetCatalog(
-        recordings=catalog.recordings,
-        issues=(),
+    stale_catalog = replace(
+        catalog,
         fingerprint="0" * 64,
     )
-    stale = inspect_current_model(tmp_path, stale_catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+    stale = inspect_current_model(tmp_path, stale_catalog, TEST_CALIBRATION)
     assert (stale.status, stale.code, stale.stale) == ("stale", "model_stale", True)
 
     (tmp_path / "current.json").write_text("{broken", encoding="utf-8")
-    incompatible = inspect_current_model(tmp_path, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
+    incompatible = inspect_current_model(tmp_path, catalog, TEST_CALIBRATION)
     assert (incompatible.status, incompatible.code) == (
         "incompatible",
         "model_incompatible",
     )
 
 
-def test_legacy_v1_active_model_pins_nested_recording_sets_status_and_prediction(
+def test_registry_revision_identity_is_checked_before_scanning_or_model_bytes(
     tmp_path: Path,
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runtime = build_legacy_runtime(tmp_path / "legacy-runtime")
-    expected = load_legacy_expectations()
-    catalog = scan_dataset(runtime.recording_root)
-    pointer = json.loads((runtime.model_root / "current.json").read_text(encoding="utf-8"))
-    manifest = json.loads(
-        (runtime.model_root / pointer["model_id"] / "manifest.json").read_text(encoding="utf-8")
+    _, result = trained
+    publish(result, tmp_path)
+    revision = registry_revision(result)
+    mismatched = replace(
+        revision,
+        revision=replace(
+            revision.revision,
+            data_fingerprint="0" * 64,
+        ),
+    )
+    monkeypatch.setattr(
+        artifacts_module,
+        "load_dataset_revision",
+        lambda *args, **kwargs: mismatched,
+    )
+    monkeypatch.setattr(
+        artifacts_module,
+        "scan_motion_recording_ids",
+        lambda *args, **kwargs: pytest.fail(
+            "a mismatched registry revision must block before raw data is scanned"
+        ),
+    )
+    monkeypatch.setattr(
+        artifacts_module,
+        "_read_model_bytes",
+        lambda *args, **kwargs: pytest.fail(
+            "a mismatched registry revision must block before model bytes are opened"
+        ),
     )
 
-    assert pointer["artifact_schema_version"] == 1
-    assert pointer["model_id"] == expected["model"]["model_id"]
-    assert manifest["artifact_schema_version"] == 1
-    assert manifest["dataset"]["recording_ids"] == expected["model"]["recording_ids"]
-    assert manifest["split"]["train_ids"] == expected["model"]["train_ids"]
-    assert manifest["split"]["holdout_ids"] == expected["model"]["holdout_ids"]
+    with pytest.raises(ModelArtifactError) as stale:
+        artifacts_module.load_current_registry_model(
+            tmp_path,
+            tmp_path / "datasets",
+            tmp_path / "recordings",
+            TEST_CALIBRATION,
+            imu_profile_id=TEST_IMU_PROFILE_ID,
+        )
 
-    status = inspect_current_model(
-        runtime.model_root,
-        catalog,
-        LEAN_FULL_RANGE_ADC_PROFILE,
-    )
-    assert [status.status, status.code, status.model_id, status.stale] == expected["model"][
-        "ready_status"
-    ]
-
-    loaded = load_current_model(
-        runtime.model_root,
-        catalog,
-        LEAN_FULL_RANGE_ADC_PROFILE,
-    )
-    prediction = predict_window(
-        loaded.model,
-        runtime.prediction_packets,
-        LEAN_FULL_RANGE_ADC_PROFILE,
-    )
-    assert prediction.label == expected["prediction"]["label"]
-    assert prediction.best_label == expected["prediction"]["best_label"]
-    assert prediction.confidence == pytest.approx(
-        expected["prediction"]["confidence"], rel=0, abs=1e-15
-    )
-    assert prediction.probability_map == pytest.approx(
-        expected["prediction"]["probabilities"], rel=0, abs=1e-15
-    )
+    assert stale.value.code == "model_stale"
 
 
-@pytest.mark.parametrize(
-    ("change", "fingerprint_key"),
-    (("missing", "missing_recording"), ("mutated", "mutated_recording")),
-)
-def test_legacy_v1_model_rejects_a_missing_or_mutated_referenced_recording(
+def test_model_listing_activation_and_deletion_preserve_schema_v2_artifacts(
     tmp_path: Path,
-    change: str,
-    fingerprint_key: str,
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runtime = build_legacy_runtime(tmp_path / "legacy-runtime")
-    expected = load_legacy_expectations()
-    if change == "missing":
-        remove_referenced_recording(runtime)
+    catalog, result = trained
+    revision = registry_revision(result)
+    monkeypatch.setattr(
+        artifacts_module,
+        "load_dataset_revision",
+        lambda *args, **kwargs: revision,
+    )
+    monkeypatch.setattr(
+        artifacts_module,
+        "scan_motion_recording_ids",
+        lambda *args, **kwargs: catalog,
+    )
+    publish(result, tmp_path, model_id="model-001")
+    publish(result, tmp_path, model_id="model-002")
+
+    listed = artifacts_module.list_models(
+        tmp_path,
+        tmp_path / "datasets",
+        tmp_path / "recordings",
+        TEST_CALIBRATION,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
+    )
+    by_id = {entry.model_id: entry for entry in listed.models}
+
+    assert set(by_id) == {"model-001", "model-002"}
+    assert by_id["model-001"].status == "ready"
+    assert by_id["model-001"].dataset_id == DATASET_ID
+    assert by_id["model-001"].dataset_revision_id == DATASET_REVISION_ID
+    assert by_id["model-001"].dataset_counts == (5, 5, 5, 5, 5, 5)
+    assert by_id["model-002"].active is True
+
+    activated = artifacts_module.activate_model(
+        tmp_path,
+        "model-001",
+        tmp_path / "datasets",
+        tmp_path / "recordings",
+        TEST_CALIBRATION,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
+    )
+    assert activated.active is True
+    assert json.loads((tmp_path / "current.json").read_text())["model_id"] == "model-001"
+
+    assert (
+        artifacts_module.delete_model_artifact(
+            tmp_path,
+            "model-002",
+            TEST_CALIBRATION,
+            imu_profile_id=TEST_IMU_PROFILE_ID,
+        )
+        is False
+    )
+    assert (
+        artifacts_module.delete_model_artifact(
+            tmp_path,
+            "model-001",
+            TEST_CALIBRATION,
+            imu_profile_id=TEST_IMU_PROFILE_ID,
+        )
+        is True
+    )
+    assert not (tmp_path / "current.json").exists()
+
+
+@pytest.mark.parametrize("legacy_target", ["pointer", "manifest"])
+def test_legacy_v1_artifact_is_incompatible_untouched_and_never_unpickled(
+    tmp_path: Path,
+    trained: tuple[MotionDatasetCatalog, MotionTrainingResult],
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_target: str,
+) -> None:
+    catalog, result = trained
+    publish(result, tmp_path)
+    if legacy_target == "pointer":
+        pointer_path = tmp_path / "current.json"
+        pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+        pointer["artifact_schema_version"] = 1
+        pointer_path.write_text(json.dumps(pointer), encoding="utf-8")
     else:
-        mutate_referenced_recording(runtime)
-    catalog = scan_dataset(runtime.recording_root)
+        rewrite_manifest(
+            tmp_path,
+            "model-001",
+            lambda payload: payload.__setitem__("artifact_schema_version", 1),
+        )
+    before = {
+        str(path.relative_to(tmp_path)): path.read_bytes()
+        for path in tmp_path.rglob("*")
+        if path.is_file()
+    }
+    monkeypatch.setattr(
+        artifacts_module.joblib,
+        "load",
+        lambda value: pytest.fail("legacy artifacts must fail before unpickling"),
+    )
 
-    assert catalog.fingerprint == expected["fingerprints"][fingerprint_key]
-    status = inspect_current_model(runtime.model_root, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
-    assert (status.status, status.code, status.stale) == ("stale", "model_stale", True)
+    status = inspect_current_model(tmp_path, catalog, TEST_CALIBRATION)
     with pytest.raises(ModelArtifactError) as blocked:
-        load_current_model(runtime.model_root, catalog, LEAN_FULL_RANGE_ADC_PROFILE)
-    assert blocked.value.code == "model_stale"
+        load_current_model(tmp_path, catalog, TEST_CALIBRATION)
+
+    after = {
+        str(path.relative_to(tmp_path)): path.read_bytes()
+        for path in tmp_path.rglob("*")
+        if path.is_file()
+    }
+    assert (status.status, status.code) == ("incompatible", "model_incompatible")
+    assert blocked.value.code == "model_incompatible"
+    assert after == before

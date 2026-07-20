@@ -23,6 +23,18 @@ class CloseFailingDemoSource(DemoSensorSource):
         raise RuntimeError("demo close failed")
 
 
+class WebWorkflow:
+    def __init__(self, hub: SensorHub) -> None:
+        self.hub = hub
+        self.calls: list[str] = []
+
+    async def initialize(self) -> None:
+        self.calls.append("initialize")
+
+    async def shutdown(self) -> None:
+        self.calls.append("shutdown")
+
+
 class WebCaptionSession:
     def __init__(
         self,
@@ -133,6 +145,26 @@ def test_create_app_stores_the_injected_packet_feed() -> None:
     app = create_app(packet_feed=feed)
 
     assert app.state.packet_feed is feed
+
+
+def test_app_adopts_the_primary_workflow_hub_and_owns_its_lifecycle() -> None:
+    workflow = WebWorkflow(SensorHub())
+    app = create_app(workflow=workflow)  # type: ignore[arg-type]
+
+    assert app.state.hub is workflow.hub
+    assert app.state.workflow is workflow
+
+    with TestClient(app):
+        assert workflow.calls == ["initialize"]
+
+    assert workflow.calls == ["initialize", "shutdown"]
+
+
+def test_app_rejects_a_primary_workflow_connected_to_a_different_hub() -> None:
+    workflow = WebWorkflow(SensorHub())
+
+    with pytest.raises(ValueError, match="same SensorHub"):
+        create_app(hub=SensorHub(), workflow=workflow)  # type: ignore[arg-type]
 
 
 @pytest.mark.anyio
@@ -430,3 +462,61 @@ async def test_caption_startup_failure_still_runs_controller_and_feed_cleanup() 
         "captions.shutdown",
         "feed.close",
     ]
+
+
+@pytest.mark.anyio
+async def test_workflow_initialize_failure_closes_preconstructed_resources_once() -> None:
+    order: list[str] = []
+    hub = SensorHub()
+
+    class FailingWorkflow(WebWorkflow):
+        async def initialize(self) -> None:
+            order.append("workflow.initialize")
+            raise RuntimeError("workflow startup failed")
+
+        async def shutdown(self) -> None:
+            order.append("workflow.shutdown")
+
+    class OrderedDisplay:
+        async def start(self) -> None:
+            order.append("display.start")
+
+        async def submit(self, view: object) -> bool:
+            del view
+            return True
+
+        async def close(self) -> None:
+            order.append("display.close")
+
+    class OrderedFeed(PacketFeed):
+        async def close(self) -> None:
+            order.append("feed.close")
+            await super().close()
+
+    workflow = FailingWorkflow(hub)
+    display = OrderedDisplay()
+    controller = CaptionController(
+        hub=hub,
+        session_factory=None,
+        display=display,
+    )
+    feed = OrderedFeed()
+    app = create_app(
+        hub=hub,
+        workflow=workflow,  # type: ignore[arg-type]
+        packet_feed=feed,
+        caption_controller=controller,
+    )
+
+    with pytest.raises(RuntimeError, match="workflow startup failed"):
+        async with app.router.lifespan_context(app):
+            raise AssertionError("lifespan must not yield after workflow startup failure")
+
+    assert order == [
+        "workflow.initialize",
+        "display.close",
+        "workflow.shutdown",
+        "feed.close",
+    ]
+    with pytest.raises(PacketFeedClosed):
+        await feed.mark()

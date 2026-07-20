@@ -15,7 +15,6 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 
 from asl_glove.captions import CaptionController, CaptionControllerError
-from asl_glove.capture import CaptureController
 from asl_glove.hub import DashboardSensorSource, SensorHub, run_sensor_source
 from asl_glove.packet_feed import PacketFeed
 from asl_glove.workflows import WorkflowCoordinator, WorkflowError
@@ -27,7 +26,7 @@ class TrainingCaptureRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     session_id: str
-    label: Literal["A", "B", "C"]
+    label: Literal["A", "B", "C", "MILK", "NEUTRAL", "OTHER"]
 
 
 class CaptionListeningRequest(BaseModel):
@@ -88,38 +87,37 @@ def create_app(
     static_root: str | Path = DEFAULT_STATIC_ROOT,
     workflow: WorkflowCoordinator | None = None,
     caption_controller: CaptionController | None = None,
-    data_root: str | Path | None = None,
-    model_root: str | Path | None = None,
-    dataset_root: str | Path | None = None,
 ) -> FastAPI:
+    workflow_hub = getattr(workflow, "hub", None) if workflow is not None else None
     if hub is not None and caption_controller is not None and caption_controller.hub is not hub:
         raise ValueError("caption_controller and create_app must use the same SensorHub")
+    if hub is not None and workflow_hub is not None and workflow_hub is not hub:
+        raise ValueError("workflow and create_app must use the same SensorHub")
+    if (
+        hub is None
+        and caption_controller is not None
+        and workflow_hub is not None
+        and workflow_hub is not caption_controller.hub
+    ):
+        raise ValueError("caption_controller and workflow must use the same SensorHub")
     if hub is not None:
         sensor_hub = hub
     elif caption_controller is not None:
         sensor_hub = cast(SensorHub, caption_controller.hub)
+    elif workflow_hub is not None:
+        sensor_hub = cast(SensorHub, workflow_hub)
     else:
         sensor_hub = SensorHub()
     sensor_packets = packet_feed if packet_feed is not None else PacketFeed()
     assets = Path(static_root)
-    if (data_root is None) != (model_root is None):
-        raise ValueError("data_root and model_root must be configured together")
     workflow_coordinator = workflow
-    if workflow_coordinator is None and data_root is not None and model_root is not None:
-        workflow_coordinator = WorkflowCoordinator(
-            hub=sensor_hub,
-            capture=CaptureController(sensor_packets, sensor_hub),
-            data_root=data_root,
-            model_root=model_root,
-            dataset_root=dataset_root,
-        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         task: asyncio.Task[None] | None = None
-        if workflow_coordinator is not None:
-            await workflow_coordinator.initialize()
         try:
+            if workflow_coordinator is not None:
+                await workflow_coordinator.initialize()
             if caption_controller is not None:
                 await caption_controller.startup()
             if source is not None:
@@ -194,7 +192,9 @@ def create_app(
                 status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail={
                     "code": "workflow_not_configured",
-                    "message": "Configure DATA_ROOT and MODEL_ROOT to enable training",
+                    "message": (
+                        "Configure the real unified glove workflow on this R4 to enable training"
+                    ),
                 },
             )
         return workflow_coordinator
@@ -370,5 +370,9 @@ def create_app(
     @app.get("/captions", response_class=FileResponse)
     async def captions_page() -> FileResponse:
         return FileResponse(assets / "captions.html", media_type="text/html")
+
+    @app.get("/motion", response_class=FileResponse)
+    async def motion_page() -> FileResponse:
+        return FileResponse(assets / "motion.html", media_type="text/html")
 
     return app

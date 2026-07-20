@@ -12,9 +12,18 @@ The ESP32 samples five flex-sensor voltage dividers and emits versioned newline-
 
 The R4 has been reimaged with 64-bit Debian 12 and is reachable through Raspberry Pi Connect and key-based SSH. The root, training, prediction, and status routes run from one loopback-only FastAPI service and are reached from the Mac through an SSH tunnel. The release gate runs the full Python suite, Ruff, formatting, static dashboard contracts, and a rendered narrow-viewport check before deployment.
 
-The connected controller is hardware-identified as an Adafruit Feather ESP32-S3 2MB PSRAM at the stable path `/dev/serial/by-id/usb-Adafruit_Feather_ESP32-S3_70:04:1d:ce:00:1c-if00`. The R4 has checksum-verified Arduino CLI 1.5.1 and Espressif core 3.3.10 installed, and the production sketch compiles for the exact `esp32:esp32:adafruit_feather_esp32s3` target.
+The connected controller is hardware-identified as an Adafruit Feather ESP32-S3
+2MB PSRAM. Its stable `/dev/serial/by-id/...` path stays in the ignored R4
+`.env` rather than project documentation. The R4 has checksum-verified Arduino
+CLI 1.5.1 and Espressif core 3.3.10 installed, and the production sketch
+compiles for the exact `esp32:esp32:adafruit_feather_esp32s3` target.
 
 The tested `firmware/pin_probe` identified the five powered ADC1 inputs as `A5`, `D5`, `D6`, `D9`, and `D10`. Production `firmware/flex_reader` is now flashed with that provisional board-label order and emits valid version-1 five-channel packets at 50 Hz. The R4 dashboard reports `SERIAL / REAL`, a fresh connected source, and zero malformed packets. The remaining hardware checkpoint is to flex each finger independently and confirm or correct the provisional thumb-to-pinky order before collecting A/B/C training data. Demo data still requires an explicit flag and never replaces a serial failure.
+
+The replacement SparkFun LSM6 identity has not yet been measured. Until the
+standalone live probe returns one exact supported identity and the complete
+schema-v2 telemetry gate passes, `flex_v1` remains the restored production and
+rollback firmware. Do not infer LSM6DS0 versus LSM6DSO from a product name.
 
 ## Local setup
 
@@ -33,6 +42,12 @@ cp .env.example .env
 
 Do not fill in `FLEX_PIN_*` until the ESP32 variant and physical connections are checked. The real runtime source remains `serial`; demo mode must be selected explicitly.
 
+The commented unified settings in `.env.example` are opt-in and all-or-none:
+`UNIFIED_DATA_ROOT`, `UNIFIED_DATASET_ROOT`, `UNIFIED_MODEL_ROOT`, and
+`IMU_PROFILE_ID` must either all be absent or all be configured. Leave them
+commented until the live `lsm6_probe` result supplies the exact chip and
+address for `IMU_PROFILE_ID`.
+
 ## R4 deployment
 
 The current R4 layout is:
@@ -42,7 +57,12 @@ The current R4 layout is:
 /home/team11/asl-glove-runtime/recordings immutable raw recordings
 /home/team11/asl-glove-runtime/datasets   named dataset registry and revisions
 /home/team11/asl-glove-runtime/models     generated model artifacts
+/home/team11/asl-glove-runtime/unified-v2 fresh isolated schema-v2 runtime
 ```
+
+The `unified-v2` directory contains separate `recordings`, `datasets`, and
+`models` roots. Configure those roots only after the live IMU probe and never
+point them at, nest them inside, or copy files from the three legacy roots.
 
 The repository includes a user-level systemd unit and installer for stable dashboard
 startup. The checked-in user service is not installed or started automatically. After
@@ -89,15 +109,26 @@ Then use <http://127.0.0.1:8000/train> or
 
 ## Dataset and model workflow
 
-The Train page owns the complete local workflow:
+After the real schema-v2 path and all four unified settings are verified, the
+Train page owns the complete local workflow:
 
 1. Select an existing dataset and choose **Use dataset**, or enter a name and create a fresh one.
 2. Create a new session after every dataset switch.
-3. Record A, B, and C examples. Each completed capture is appended to one immutable revision of the active dataset.
-4. Train when every label has at least five clean recordings.
+3. Record `A`, `B`, `C`, `MILK`, `NEUTRAL`, and `OTHER` examples. Each completed capture is appended to one immutable revision of the active dataset.
+4. Train when every one of the six labels has at least five clean recordings.
 5. Select a saved model and choose **Use model**. Merely changing a selector never activates anything.
 
 The Predict page has the same explicit saved-model selector. A model stays bound to the exact historical dataset revision it trained on, so starting a fresh training dataset does not make an older valid model stale.
+
+Each recording contains exactly 30 timesteps. Every timestep contributes
+exactly 11 model inputs in this order: five normalized flex values, gyro X/Y/Z
+from the IMU, and relative angle X/Y/Z integrated on the ESP32. Acceleration is
+not recorded or used as a model feature.
+
+The Motion page is values-only. It displays the live three-axis angular
+velocity supplied by the IMU, the three-axis relative angular position
+calculated on the ESP32, and the SparkFun IMU's three accelerometer values. It
+does not record, train, predict, reset, or infer linear position.
 
 Deletion is permanent and local to the R4:
 
@@ -108,7 +139,8 @@ Deletion is permanent and local to the R4:
 - deleting the active model leaves prediction disabled until another saved model is activated.
 
 Raw recordings and generated models remain outside Git. Back up
-`/home/team11/asl-glove-runtime` before a live migration or a destructive cleanup.
+`/home/team11/asl-glove-runtime` before a destructive cleanup. The legacy
+roots remain byte-preserved and isolated from the fresh unified workflow.
 
 ## Run the dashboard on the Mac
 
@@ -165,21 +197,21 @@ rollback, and the real-hardware acceptance checklist.
 
 Raw sensor recordings, local calibration profiles, generated models, `.env`, and secrets are excluded from Git.
 
-## Legacy dataset migration
+## Legacy data preservation
 
-The existing A/B/C recordings and trained model artifacts can be indexed into
-the named-dataset registry without rewriting either source. Stop the dashboard,
-make a normal backup, and inspect the discovered counts first:
+Legacy schema-v1 migration is retired. Do not run
+`scripts/migrate_dataset_registry.py`, and do not copy, convert, index, or
+relabel existing A/B/C recordings or model artifacts for the unified workflow.
+The application also performs no automatic migration at startup.
 
-```bash
-python scripts/migrate_dataset_registry.py \
-  --data-root /home/team11/asl-glove-runtime/recordings \
-  --dataset-root /home/team11/asl-glove-runtime/datasets \
-  --model-root /home/team11/asl-glove-runtime/models \
-  --dry-run
+Keep the existing `recordings`, `datasets`, and `models` roots unchanged. A
+unified deployment starts with fresh, isolated storage only:
+
+```text
+/home/team11/asl-glove-runtime/unified-v2/recordings
+/home/team11/asl-glove-runtime/unified-v2/datasets
+/home/team11/asl-glove-runtime/unified-v2/models
 ```
 
-Apply the same inspected mapping explicitly by replacing `--dry-run` with
-`--apply`. The migration holds the shared runtime lock, publishes the
-`legacy-abc` registry atomically, and is safe to rerun after success or an
-interruption. It never migrates automatically when the dashboard starts.
+Hash the legacy roots before and after deployment and require byte-identical
+results. Any difference is a failed rollout and requires rollback.

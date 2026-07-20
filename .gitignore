@@ -31,3 +31,6 @@ firmware/**/.pio/
 
 # Isolated feature worktrees
 .worktrees/
+
+# Local agent task briefs, review packages, and progress ledger
+.superpowers/

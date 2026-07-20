@@ -10,26 +10,28 @@ import secrets
 import shutil
 import stat
 import tempfile
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
 from asl_glove.calibration import CalibrationProfile
-from asl_glove.dataset import DatasetCatalogError, scan_recording_ids
-from asl_glove.features import LEAN_FULL_RANGE_ADC_PROFILE
 from asl_glove.filesystem import atomic_publish_directory
-from asl_glove.lean import ALLOWED_LABELS
+from asl_glove.motion import MOTION_LABELS
+from asl_glove.motion_dataset import MotionDatasetError, scan_motion_recording_ids
+from asl_glove.motion_features import MOTION_FEATURE_SCHEMA_NAME, MOTION_FEATURE_SCHEMA_VERSION
 from asl_glove.recordings import RECORDING_ID_PATTERN
 
-DATASET_SCHEMA_VERSION = 1
-DATASET_REVISION_SCHEMA_VERSION = 1
-DATASET_POINTER_SCHEMA_VERSION = 1
-ACTIVE_DATASET_POINTER_SCHEMA_VERSION = 1
+DATASET_SCHEMA_VERSION = 2
+DATASET_REVISION_SCHEMA_VERSION = 2
+DATASET_POINTER_SCHEMA_VERSION = 2
+ACTIVE_DATASET_POINTER_SCHEMA_VERSION = 2
 DISPLAY_NAME_MAX_LENGTH = 80
 DATASET_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 REVISION_ID_PATTERN = re.compile(r"^revision-([0-9]{6})-([0-9a-f]{12})$")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_REGISTRY_MUTATION_LOCK = threading.RLock()
 
 
 class DatasetRegistryError(ValueError):
@@ -46,7 +48,11 @@ class DatasetMetadata:
     display_name: str
     created_at: datetime
     source: Literal["live_glove"]
-    labels: tuple[str, str, str]
+    labels: tuple[str, ...]
+    calibration_id: str
+    imu_profile_id: str
+    feature_schema_name: str
+    feature_schema_version: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +62,7 @@ class DatasetRevision:
     parent_revision_id: str | None
     created_at: datetime
     recording_ids: tuple[str, ...]
-    counts: tuple[int, int, int]
+    counts: tuple[int, ...]
     data_fingerprint: str
     revision_sha256: str
 
@@ -204,6 +210,148 @@ def _dataset_root(root: str | Path, *, create: bool) -> Path:
     )
 
 
+def _open_existing_real_directory(
+    path: Path,
+    *,
+    code: str,
+) -> tuple[Path, int]:
+    safe_path = _validate_real_absolute_path(path, code=code, create=False)
+    if ".." in safe_path.parts:
+        raise DatasetRegistryError(code, f"{safe_path} cannot contain parent traversal")
+
+    flags = (
+        os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    descriptor = -1
+    ownership_transferred = False
+    try:
+        descriptor = os.open(safe_path.anchor, flags)
+        for component in safe_path.parts[1:]:
+            child_descriptor = os.open(
+                component,
+                flags,
+                dir_fd=descriptor,
+            )
+            try:
+                if not stat.S_ISDIR(os.fstat(child_descriptor).st_mode):
+                    raise DatasetRegistryError(
+                        code,
+                        f"{safe_path} must be a real directory",
+                    )
+            except Exception:
+                os.close(child_descriptor)
+                raise
+            os.close(descriptor)
+            descriptor = child_descriptor
+        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise DatasetRegistryError(code, f"{safe_path} must be a real directory")
+        ownership_transferred = True
+        return safe_path, descriptor
+    except DatasetRegistryError:
+        raise
+    except OSError as exc:
+        raise DatasetRegistryError(
+            code,
+            f"Could not safely open directory {safe_path}: {exc}",
+        ) from exc
+    finally:
+        if descriptor >= 0 and not ownership_transferred:
+            os.close(descriptor)
+
+
+def _directory_identity_at(
+    parent_descriptor: int,
+    name: str,
+    *,
+    code: str,
+    description: str,
+) -> tuple[int, int]:
+    try:
+        metadata = os.stat(
+            name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+    except OSError as exc:
+        raise DatasetRegistryError(
+            code,
+            f"Could not inspect {description}: {exc}",
+        ) from exc
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise DatasetRegistryError(code, f"{description} must be a real directory")
+    return metadata.st_dev, metadata.st_ino
+
+
+def _remove_directory_tree_at(
+    parent_descriptor: int,
+    name: str,
+    expected_identity: tuple[int, int],
+    *,
+    code: str,
+    description: str,
+) -> None:
+    flags = (
+        os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    descriptor = -1
+    try:
+        descriptor = os.open(
+            name,
+            flags,
+            dir_fd=parent_descriptor,
+        )
+        opened = os.fstat(descriptor)
+        if not stat.S_ISDIR(opened.st_mode) or (opened.st_dev, opened.st_ino) != expected_identity:
+            raise DatasetRegistryError(
+                code,
+                f"{description} changed before deletion",
+            )
+        for entry in os.listdir(descriptor):
+            metadata = os.stat(
+                entry,
+                dir_fd=descriptor,
+                follow_symlinks=False,
+            )
+            if stat.S_ISDIR(metadata.st_mode):
+                _remove_directory_tree_at(
+                    descriptor,
+                    entry,
+                    (metadata.st_dev, metadata.st_ino),
+                    code=code,
+                    description=f"{description}/{entry}",
+                )
+            else:
+                os.unlink(entry, dir_fd=descriptor)
+        current_identity = _directory_identity_at(
+            parent_descriptor,
+            name,
+            code=code,
+            description=description,
+        )
+        if current_identity != expected_identity:
+            raise DatasetRegistryError(
+                code,
+                f"{description} changed during deletion",
+            )
+    except DatasetRegistryError:
+        raise
+    except OSError as exc:
+        raise DatasetRegistryError(
+            code,
+            f"Could not safely remove {description}: {exc}",
+        ) from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    try:
+        os.rmdir(name, dir_fd=parent_descriptor)
+    except OSError as exc:
+        raise DatasetRegistryError(
+            code,
+            f"Could not remove {description}: {exc}",
+        ) from exc
+
+
 def _validate_dataset_id(dataset_id: object) -> str:
     if not isinstance(dataset_id, str) or DATASET_ID_PATTERN.fullmatch(dataset_id) is None:
         raise DatasetRegistryError(
@@ -253,11 +401,45 @@ def _metadata_payload(metadata: DatasetMetadata) -> dict[str, object]:
         "created_at": metadata.created_at.isoformat(),
         "source": metadata.source,
         "labels": list(metadata.labels),
+        "calibration_id": metadata.calibration_id,
+        "imu_profile_id": metadata.imu_profile_id,
+        "feature_schema_name": metadata.feature_schema_name,
+        "feature_schema_version": metadata.feature_schema_version,
     }
 
 
-def _parse_metadata(path: Path, expected_dataset_id: str) -> DatasetMetadata:
+def _validate_imu_profile_id(imu_profile_id: object) -> str:
+    if (
+        not isinstance(imu_profile_id, str)
+        or RECORDING_ID_PATTERN.fullmatch(imu_profile_id) is None
+    ):
+        raise DatasetRegistryError(
+            "invalid_imu_profile_id",
+            "IMU profile IDs must use 1-64 letters, numbers, underscores, or hyphens",
+        )
+    return imu_profile_id
+
+
+def _parse_metadata(
+    path: Path,
+    expected_dataset_id: str,
+    profile: CalibrationProfile,
+    imu_profile_id: str,
+) -> DatasetMetadata:
     payload = _read_json_object(path, "invalid_metadata")
+    if (
+        "dataset_schema_version" not in payload
+        or type(payload["dataset_schema_version"]) is not int
+    ):
+        raise DatasetRegistryError(
+            "invalid_metadata",
+            "Dataset metadata schema discriminator is invalid",
+        )
+    if payload["dataset_schema_version"] != DATASET_SCHEMA_VERSION:
+        raise DatasetRegistryError(
+            "dataset_incompatible",
+            "Unsupported dataset metadata schema",
+        )
     if set(payload) != {
         "dataset_schema_version",
         "dataset_id",
@@ -265,10 +447,12 @@ def _parse_metadata(path: Path, expected_dataset_id: str) -> DatasetMetadata:
         "created_at",
         "source",
         "labels",
+        "calibration_id",
+        "imu_profile_id",
+        "feature_schema_name",
+        "feature_schema_version",
     }:
         raise DatasetRegistryError("invalid_metadata", "Dataset metadata fields are invalid")
-    if payload["dataset_schema_version"] != DATASET_SCHEMA_VERSION:
-        raise DatasetRegistryError("invalid_metadata", "Unsupported dataset metadata schema")
     dataset_id = _validate_dataset_id(payload["dataset_id"])
     if dataset_id != expected_dataset_id:
         raise DatasetRegistryError(
@@ -279,14 +463,40 @@ def _parse_metadata(path: Path, expected_dataset_id: str) -> DatasetMetadata:
     created_at = _parse_utc_timestamp(payload["created_at"], code="invalid_metadata")
     if payload["source"] != "live_glove":
         raise DatasetRegistryError("invalid_metadata", "Dataset source must be live_glove")
-    if payload["labels"] != list(ALLOWED_LABELS):
-        raise DatasetRegistryError("invalid_metadata", "Dataset labels must be exactly A, B, C")
+    if payload["labels"] != list(MOTION_LABELS):
+        raise DatasetRegistryError(
+            "invalid_metadata",
+            f"Dataset labels must be exactly {', '.join(MOTION_LABELS)}",
+        )
+    if payload["calibration_id"] != profile.calibration_id:
+        raise DatasetRegistryError(
+            "dataset_incompatible",
+            "Dataset calibration does not match the active calibration",
+        )
+    if payload["imu_profile_id"] != imu_profile_id:
+        raise DatasetRegistryError(
+            "dataset_incompatible",
+            "Dataset IMU profile does not match the active IMU profile",
+        )
+    if (
+        payload["feature_schema_name"] != MOTION_FEATURE_SCHEMA_NAME
+        or type(payload["feature_schema_version"]) is not int
+        or payload["feature_schema_version"] != MOTION_FEATURE_SCHEMA_VERSION
+    ):
+        raise DatasetRegistryError(
+            "dataset_incompatible",
+            "Dataset feature schema does not match the unified runtime",
+        )
     return DatasetMetadata(
         dataset_id=dataset_id,
         display_name=display_name,
         created_at=created_at,
         source="live_glove",
-        labels=ALLOWED_LABELS,
+        labels=MOTION_LABELS,
+        calibration_id=profile.calibration_id,
+        imu_profile_id=imu_profile_id,
+        feature_schema_name=MOTION_FEATURE_SCHEMA_NAME,
+        feature_schema_version=MOTION_FEATURE_SCHEMA_VERSION,
     )
 
 
@@ -296,7 +506,7 @@ def _revision_content_payload(
     parent_revision_id: str | None,
     created_at: datetime,
     recording_ids: tuple[str, ...],
-    counts: tuple[int, int, int],
+    counts: tuple[int, ...],
     data_fingerprint: str,
 ) -> dict[str, object]:
     return {
@@ -305,7 +515,7 @@ def _revision_content_payload(
         "parent_revision_id": parent_revision_id,
         "created_at": created_at.isoformat(),
         "recording_ids": list(recording_ids),
-        "counts": dict(zip(ALLOWED_LABELS, counts, strict=True)),
+        "counts": dict(zip(MOTION_LABELS, counts, strict=True)),
         "data_fingerprint": data_fingerprint,
     }
 
@@ -317,7 +527,7 @@ def _make_revision(
     parent_revision_id: str | None,
     created_at: datetime,
     recording_ids: tuple[str, ...],
-    counts: tuple[int, int, int],
+    counts: tuple[int, ...],
     data_fingerprint: str,
 ) -> DatasetRevision:
     content = _revision_content_payload(
@@ -373,7 +583,10 @@ def _parse_revision(path: Path, expected_dataset_id: str) -> DatasetRevision:
     if set(payload) != expected_fields:
         raise DatasetRegistryError("invalid_revision", "Dataset revision fields are invalid")
     if payload["dataset_revision_schema_version"] != DATASET_REVISION_SCHEMA_VERSION:
-        raise DatasetRegistryError("invalid_revision", "Unsupported dataset revision schema")
+        raise DatasetRegistryError(
+            "dataset_incompatible",
+            "Unsupported dataset revision schema",
+        )
     if payload["dataset_id"] != expected_dataset_id:
         raise DatasetRegistryError("dataset_id_mismatch", "Revision belongs to another dataset")
     revision_id = payload["revision_id"]
@@ -424,9 +637,9 @@ def _parse_revision(path: Path, expected_dataset_id: str) -> DatasetRevision:
             "Revision recording IDs must be sorted, unique, and safe",
         )
     raw_counts = payload["counts"]
-    if not isinstance(raw_counts, dict) or set(raw_counts) != set(ALLOWED_LABELS):
+    if not isinstance(raw_counts, dict) or set(raw_counts) != set(MOTION_LABELS):
         raise DatasetRegistryError("invalid_revision", "Revision counts are invalid")
-    counts = tuple(raw_counts[label] for label in ALLOWED_LABELS)
+    counts = tuple(raw_counts[label] for label in MOTION_LABELS)
     if any(type(count) is not int or count < 0 for count in counts):
         raise DatasetRegistryError("invalid_revision", "Revision counts are invalid")
     if sum(counts) != len(raw_ids):
@@ -470,20 +683,102 @@ def _active_pointer_payload(revision: DatasetRevision) -> dict[str, object]:
 
 
 def _read_json_object(path: Path, code: str) -> dict[str, object]:
+    descriptor = -1
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    payload: object = None
+    failure: DatasetRegistryError | None = None
+    cause: BaseException | None = None
     try:
-        if path.is_symlink() or not path.is_file():
-            raise DatasetRegistryError(code, f"Required JSON file is missing: {path.name}")
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except DatasetRegistryError:
-        raise
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise DatasetRegistryError(code, f"Could not read {path.name}: {exc}") from exc
+        descriptor = os.open(path, flags)
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise DatasetRegistryError(
+                code,
+                f"Required JSON file is not a regular file: {path.name}",
+            )
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            raw = handle.read()
+        payload = json.loads(raw.decode("utf-8"))
+    except DatasetRegistryError as exc:
+        failure = exc
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        failure = DatasetRegistryError(code, f"Could not read {path.name}: {exc}")
+        cause = exc
+    finally:
+        if descriptor >= 0:
+            try:
+                os.close(descriptor)
+            except OSError as exc:
+                if failure is None:
+                    failure = DatasetRegistryError(
+                        code,
+                        f"Could not close {path.name}: {exc}",
+                    )
+                    cause = exc
+    if failure is not None:
+        if cause is not None:
+            raise failure from cause
+        raise failure
     if not isinstance(payload, dict):
         raise DatasetRegistryError(code, f"{path.name} must contain a JSON object")
     return payload
 
 
-def _load_dataset_state(root: Path, dataset_id: str) -> _DatasetState:
+def _read_optional_active_pointer(root: Path) -> dict[str, object] | None:
+    path = root / "active.json"
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise DatasetRegistryError(
+            "invalid_active_pointer",
+            f"Could not inspect active.json: {exc}",
+        ) from exc
+
+    pointer = _read_json_object(path, "invalid_active_pointer")
+    if set(pointer) != {
+        "active_dataset_pointer_schema_version",
+        "dataset_id",
+        "revision_id",
+        "revision_sha256",
+    }:
+        raise DatasetRegistryError(
+            "invalid_active_pointer",
+            "Active dataset pointer fields are invalid",
+        )
+    version = pointer["active_dataset_pointer_schema_version"]
+    if type(version) is not int:
+        raise DatasetRegistryError(
+            "invalid_active_pointer",
+            "Active dataset pointer schema discriminator is invalid",
+        )
+    if version != ACTIVE_DATASET_POINTER_SCHEMA_VERSION:
+        raise DatasetRegistryError(
+            "dataset_incompatible",
+            "Unsupported active dataset pointer schema",
+        )
+    _validate_dataset_id(pointer["dataset_id"])
+    revision_id = pointer["revision_id"]
+    revision_sha256 = pointer["revision_sha256"]
+    if (
+        not isinstance(revision_id, str)
+        or REVISION_ID_PATTERN.fullmatch(revision_id) is None
+        or not isinstance(revision_sha256, str)
+        or SHA256_PATTERN.fullmatch(revision_sha256) is None
+    ):
+        raise DatasetRegistryError(
+            "invalid_active_pointer",
+            "Active dataset pointer revision identity is invalid",
+        )
+    return pointer
+
+
+def _load_dataset_state(
+    root: Path,
+    dataset_id: str,
+    profile: CalibrationProfile,
+    imu_profile_id: str,
+) -> _DatasetState:
     dataset_path = root / dataset_id
     try:
         if dataset_path.is_symlink():
@@ -507,7 +802,12 @@ def _load_dataset_state(root: Path, dataset_id: str) -> _DatasetState:
     if revisions_path.is_symlink() or not revisions_path.is_dir():
         raise DatasetRegistryError("invalid_revision", "Revisions path must be a real directory")
 
-    metadata = _parse_metadata(entries["metadata.json"], dataset_id)
+    metadata = _parse_metadata(
+        entries["metadata.json"],
+        dataset_id,
+        profile,
+        imu_profile_id,
+    )
     try:
         revision_entries = sorted(revisions_path.iterdir(), key=lambda item: item.name)
     except OSError as exc:
@@ -555,6 +855,11 @@ def _load_dataset_state(root: Path, dataset_id: str) -> _DatasetState:
         pointer["dataset_pointer_schema_version"] != DATASET_POINTER_SCHEMA_VERSION
         or pointer["dataset_id"] != dataset_id
     ):
+        if pointer["dataset_pointer_schema_version"] != DATASET_POINTER_SCHEMA_VERSION:
+            raise DatasetRegistryError(
+                "dataset_incompatible",
+                "Unsupported dataset pointer schema",
+            )
         raise DatasetRegistryError("invalid_pointer", "Dataset pointer identity is invalid")
     current = next(
         (revision for revision in revisions if revision.revision_id == pointer["revision_id"]),
@@ -578,7 +883,14 @@ def _new_dataset_id(created_at: datetime) -> str:
     return f"dataset-{created_at:%Y%m%d}-{secrets.token_hex(4)}"
 
 
-def create_dataset(root: Path, display_name: str) -> DatasetMetadata:
+def create_dataset(
+    root: Path,
+    display_name: str,
+    profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
+) -> DatasetMetadata:
+    safe_imu_profile_id = _validate_imu_profile_id(imu_profile_id)
     root_path = _dataset_root(root, create=False)
     normalized_name = _validate_display_name(display_name)
     root_path = _dataset_root(root_path, create=True)
@@ -594,16 +906,25 @@ def create_dataset(root: Path, display_name: str) -> DatasetMetadata:
         display_name=normalized_name,
         created_at=created_at,
         source="live_glove",
-        labels=ALLOWED_LABELS,
+        labels=MOTION_LABELS,
+        calibration_id=profile.calibration_id,
+        imu_profile_id=safe_imu_profile_id,
+        feature_schema_name=MOTION_FEATURE_SCHEMA_NAME,
+        feature_schema_version=MOTION_FEATURE_SCHEMA_VERSION,
     )
-    empty_catalog = scan_recording_ids(root_path, ())
+    empty_catalog = scan_motion_recording_ids(
+        root_path,
+        (),
+        profile,
+        imu_profile_id=safe_imu_profile_id,
+    )
     revision = _make_revision(
         dataset_id=dataset_id,
         sequence=1,
         parent_revision_id=None,
         created_at=created_at,
         recording_ids=(),
-        counts=(0, 0, 0),
+        counts=tuple(0 for _ in MOTION_LABELS),
         data_fingerprint=empty_catalog.fingerprint,
     )
 
@@ -627,10 +948,17 @@ def create_dataset(root: Path, display_name: str) -> DatasetMetadata:
     return metadata
 
 
-def load_dataset(root: Path, dataset_id: str) -> LoadedDataset:
+def load_dataset(
+    root: Path,
+    dataset_id: str,
+    profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
+) -> LoadedDataset:
     root_path = _dataset_root(root, create=False)
     safe_id = _validate_dataset_id(dataset_id)
-    state = _load_dataset_state(root_path, safe_id)
+    safe_imu_profile_id = _validate_imu_profile_id(imu_profile_id)
+    state = _load_dataset_state(root_path, safe_id, profile, safe_imu_profile_id)
     return LoadedDataset(metadata=state.metadata, revision=state.current)
 
 
@@ -638,10 +966,14 @@ def load_dataset_revision(
     root: Path,
     dataset_id: str,
     revision_id: str,
+    profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
 ) -> LoadedDataset:
     root_path = _dataset_root(root, create=False)
     safe_id = _validate_dataset_id(dataset_id)
-    state = _load_dataset_state(root_path, safe_id)
+    safe_imu_profile_id = _validate_imu_profile_id(imu_profile_id)
+    state = _load_dataset_state(root_path, safe_id, profile, safe_imu_profile_id)
     revision = next(
         (item for item in state.revisions if item.revision_id == revision_id),
         None,
@@ -658,13 +990,26 @@ def resolve_dataset_revision(
     root: Path,
     recording_ids: tuple[str, ...],
     data_fingerprint: str,
+    profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
 ) -> LoadedDataset:
     root_path = _dataset_root(root, create=False)
-    registry = list_datasets(root_path)
+    safe_imu_profile_id = _validate_imu_profile_id(imu_profile_id)
+    registry = list_datasets(
+        root_path,
+        profile,
+        imu_profile_id=safe_imu_profile_id,
+    )
     registry.require_clean()
     matches: list[LoadedDataset] = []
     for loaded in registry.datasets:
-        state = _load_dataset_state(root_path, loaded.metadata.dataset_id)
+        state = _load_dataset_state(
+            root_path,
+            loaded.metadata.dataset_id,
+            profile,
+            safe_imu_profile_id,
+        )
         matches.extend(
             LoadedDataset(metadata=state.metadata, revision=revision)
             for revision in state.revisions
@@ -684,10 +1029,17 @@ def resolve_dataset_revision(
     return matches[0]
 
 
-def dataset_recording_ids(root: Path, dataset_id: str) -> tuple[str, ...]:
+def dataset_recording_ids(
+    root: Path,
+    dataset_id: str,
+    profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
+) -> tuple[str, ...]:
     root_path = _dataset_root(root, create=False)
     safe_id = _validate_dataset_id(dataset_id)
-    state = _load_dataset_state(root_path, safe_id)
+    safe_imu_profile_id = _validate_imu_profile_id(imu_profile_id)
+    state = _load_dataset_state(root_path, safe_id, profile, safe_imu_profile_id)
     return tuple(
         sorted(
             {
@@ -703,48 +1055,111 @@ def delete_dataset_storage(
     root: Path,
     data_root: Path,
     dataset_id: str,
+    profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
+) -> tuple[str, ...]:
+    with _REGISTRY_MUTATION_LOCK:
+        return _delete_dataset_storage_locked(
+            root,
+            data_root,
+            dataset_id,
+            profile,
+            imu_profile_id=imu_profile_id,
+        )
+
+
+def _delete_dataset_storage_locked(
+    root: Path,
+    data_root: Path,
+    dataset_id: str,
+    profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
 ) -> tuple[str, ...]:
     root_path = _dataset_root(root, create=False)
     safe_id = _validate_dataset_id(dataset_id)
-    owned_ids = dataset_recording_ids(root_path, safe_id)
-    recording_paths = [Path(data_root) / recording_id for recording_id in owned_ids]
-    for path in recording_paths:
-        if path.parent != Path(data_root) or path.is_symlink() or not path.is_dir():
-            raise DatasetRegistryError(
-                "invalid_recording",
-                f"Owned recording is missing or unsafe: {path.name}",
-            )
-    destination = root_path / safe_id
-    if destination.is_symlink() or not destination.is_dir():
-        raise DatasetRegistryError("dataset_not_found", f"Unknown dataset: {safe_id}")
-    for path in recording_paths:
-        shutil.rmtree(path)
-    shutil.rmtree(destination)
-    _fsync_directory(Path(data_root))
-    _fsync_directory(root_path)
-    return owned_ids
-
-
-def load_active_dataset(root: Path) -> LoadedDataset:
-    root_path = _dataset_root(root, create=False)
-    pointer = _read_json_object(root_path / "active.json", "active_dataset_missing")
-    if set(pointer) != {
-        "active_dataset_pointer_schema_version",
-        "dataset_id",
-        "revision_id",
-        "revision_sha256",
-    }:
-        raise DatasetRegistryError(
-            "invalid_active_pointer",
-            "Active dataset pointer fields are invalid",
+    safe_imu_profile_id = _validate_imu_profile_id(imu_profile_id)
+    _, data_descriptor = _open_existing_real_directory(
+        Path(data_root),
+        code="invalid_data_root",
+    )
+    dataset_descriptor = -1
+    try:
+        _, dataset_descriptor = _open_existing_real_directory(
+            root_path,
+            code="invalid_dataset_root",
         )
-    if pointer["active_dataset_pointer_schema_version"] != ACTIVE_DATASET_POINTER_SCHEMA_VERSION:
+        owned_ids = dataset_recording_ids(
+            root_path,
+            safe_id,
+            profile,
+            imu_profile_id=safe_imu_profile_id,
+        )
+        recording_identities = tuple(
+            (
+                recording_id,
+                _directory_identity_at(
+                    data_descriptor,
+                    recording_id,
+                    code="invalid_recording",
+                    description=f"owned recording {recording_id}",
+                ),
+            )
+            for recording_id in owned_ids
+        )
+        dataset_identity = _directory_identity_at(
+            dataset_descriptor,
+            safe_id,
+            code="dataset_not_found",
+            description=f"dataset {safe_id}",
+        )
+
+        for recording_id, identity in recording_identities:
+            _remove_directory_tree_at(
+                data_descriptor,
+                recording_id,
+                identity,
+                code="invalid_recording",
+                description=f"owned recording {recording_id}",
+            )
+        _remove_directory_tree_at(
+            dataset_descriptor,
+            safe_id,
+            dataset_identity,
+            code="dataset_not_found",
+            description=f"dataset {safe_id}",
+        )
+        os.fsync(data_descriptor)
+        os.fsync(dataset_descriptor)
+        return owned_ids
+    finally:
+        if dataset_descriptor >= 0:
+            os.close(dataset_descriptor)
+        os.close(data_descriptor)
+
+
+def load_active_dataset(
+    root: Path,
+    profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
+) -> LoadedDataset:
+    root_path = _dataset_root(root, create=False)
+    pointer = _read_optional_active_pointer(root_path)
+    if pointer is None:
         raise DatasetRegistryError(
-            "invalid_active_pointer",
-            "Unsupported active dataset pointer schema",
+            "active_dataset_missing",
+            "No active dataset is configured",
         )
     dataset_id = _validate_dataset_id(pointer["dataset_id"])
-    loaded = load_dataset(root_path, dataset_id)
+    safe_imu_profile_id = _validate_imu_profile_id(imu_profile_id)
+    loaded = load_dataset(
+        root_path,
+        dataset_id,
+        profile,
+        imu_profile_id=safe_imu_profile_id,
+    )
     if (
         pointer["revision_id"] != loaded.revision.revision_id
         or pointer["revision_sha256"] != loaded.revision.revision_sha256
@@ -756,15 +1171,37 @@ def load_active_dataset(root: Path) -> LoadedDataset:
     return loaded
 
 
-def activate_dataset(root: Path, dataset_id: str) -> LoadedDataset:
-    root_path = _dataset_root(root, create=False)
-    loaded = load_dataset(root_path, dataset_id)
-    _atomic_write_json(root_path / "active.json", _active_pointer_payload(loaded.revision))
-    return loaded
+def activate_dataset(
+    root: Path,
+    dataset_id: str,
+    profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
+) -> LoadedDataset:
+    with _REGISTRY_MUTATION_LOCK:
+        root_path = _dataset_root(root, create=False)
+        safe_imu_profile_id = _validate_imu_profile_id(imu_profile_id)
+        loaded = load_dataset(
+            root_path,
+            dataset_id,
+            profile,
+            imu_profile_id=safe_imu_profile_id,
+        )
+        _atomic_write_json(
+            root_path / "active.json",
+            _active_pointer_payload(loaded.revision),
+        )
+        return loaded
 
 
-def list_datasets(root: Path) -> DatasetRegistryCatalog:
+def list_datasets(
+    root: Path,
+    profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
+) -> DatasetRegistryCatalog:
     root_path = _dataset_root(root, create=False)
+    safe_imu_profile_id = _validate_imu_profile_id(imu_profile_id)
     if not root_path.exists():
         return DatasetRegistryCatalog(datasets=(), issues=())
     datasets: list[LoadedDataset] = []
@@ -814,7 +1251,12 @@ def list_datasets(root: Path) -> DatasetRegistryCatalog:
             continue
         try:
             safe_id = _validate_dataset_id(path.name)
-            loaded = load_dataset(root_path, safe_id)
+            loaded = load_dataset(
+                root_path,
+                safe_id,
+                profile,
+                imu_profile_id=safe_imu_profile_id,
+            )
             if loaded.metadata.dataset_id in seen_ids:
                 raise DatasetRegistryError(
                     "duplicate_dataset_id",
@@ -830,15 +1272,30 @@ def list_datasets(root: Path) -> DatasetRegistryCatalog:
     )
 
 
-def inspect_recording_ownership(root: Path) -> RecordingOwnership:
+def inspect_recording_ownership(
+    root: Path,
+    profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
+) -> RecordingOwnership:
     root_path = _dataset_root(root, create=False)
     if not root_path.exists():
         return RecordingOwnership(entries=())
     owners: dict[str, str] = {}
-    catalog = list_datasets(root_path)
+    safe_imu_profile_id = _validate_imu_profile_id(imu_profile_id)
+    catalog = list_datasets(
+        root_path,
+        profile,
+        imu_profile_id=safe_imu_profile_id,
+    )
     catalog.require_clean()
     for loaded in catalog.datasets:
-        state = _load_dataset_state(root_path, loaded.metadata.dataset_id)
+        state = _load_dataset_state(
+            root_path,
+            loaded.metadata.dataset_id,
+            profile,
+            safe_imu_profile_id,
+        )
         for revision in state.revisions:
             for recording_id in revision.recording_ids:
                 existing = owners.get(recording_id)
@@ -857,13 +1314,41 @@ def append_recording(
     data_root: Path,
     dataset_id: str,
     recording_id: str,
-    profile: CalibrationProfile = LEAN_FULL_RANGE_ADC_PROFILE,
+    profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
+) -> DatasetRevision:
+    with _REGISTRY_MUTATION_LOCK:
+        return _append_recording_locked(
+            dataset_root,
+            data_root,
+            dataset_id,
+            recording_id,
+            profile,
+            imu_profile_id=imu_profile_id,
+        )
+
+
+def _append_recording_locked(
+    dataset_root: Path,
+    data_root: Path,
+    dataset_id: str,
+    recording_id: str,
+    profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
 ) -> DatasetRevision:
     root_path = _dataset_root(dataset_root, create=False)
     safe_dataset_id = _validate_dataset_id(dataset_id)
     if not isinstance(recording_id, str) or RECORDING_ID_PATTERN.fullmatch(recording_id) is None:
         raise DatasetRegistryError("invalid_recording_id", "Recording ID is invalid")
-    state = _load_dataset_state(root_path, safe_dataset_id)
+    safe_imu_profile_id = _validate_imu_profile_id(imu_profile_id)
+    state = _load_dataset_state(
+        root_path,
+        safe_dataset_id,
+        profile,
+        safe_imu_profile_id,
+    )
     if state.current != state.revisions[-1]:
         raise DatasetRegistryError(
             "orphan_revision",
@@ -874,7 +1359,22 @@ def append_recording(
             "duplicate_recording",
             f"Recording already belongs to the current revision: {recording_id}",
         )
-    owner = inspect_recording_ownership(root_path).owner_for(recording_id)
+    previous_active_pointer = _read_optional_active_pointer(root_path)
+    previous_target_pointer = _active_pointer_payload(state.current)
+    if (
+        previous_active_pointer is not None
+        and previous_active_pointer["dataset_id"] == safe_dataset_id
+        and previous_active_pointer != previous_target_pointer
+    ):
+        raise DatasetRegistryError(
+            "active_pointer_mismatch",
+            "Active dataset pointer does not match its current revision",
+        )
+    owner = inspect_recording_ownership(
+        root_path,
+        profile,
+        imu_profile_id=safe_imu_profile_id,
+    ).owner_for(recording_id)
     if owner is not None and owner != safe_dataset_id:
         raise DatasetRegistryError(
             "ownership_conflict",
@@ -882,13 +1382,18 @@ def append_recording(
         )
 
     proposed_ids = tuple(sorted((*state.current.recording_ids, recording_id)))
-    catalog = scan_recording_ids(data_root, proposed_ids, profile)
+    catalog = scan_motion_recording_ids(
+        data_root,
+        proposed_ids,
+        profile,
+        imu_profile_id=safe_imu_profile_id,
+    )
     try:
         catalog.require_clean()
-    except DatasetCatalogError as exc:
+    except MotionDatasetError as exc:
         raise DatasetRegistryError("invalid_recordings", str(exc)) from exc
     counts_map = catalog.counts
-    counts = tuple(counts_map[label] for label in ALLOWED_LABELS)
+    counts = tuple(counts_map[label] for label in MOTION_LABELS)
     revision = _make_revision(
         dataset_id=safe_dataset_id,
         sequence=len(state.revisions) + 1,
@@ -901,13 +1406,60 @@ def append_recording(
 
     dataset_path = root_path / safe_dataset_id
     revision_path = dataset_path / "revisions" / f"{revision.revision_id}.json"
+    current_path = dataset_path / "current.json"
+    active_path = root_path / "active.json"
+    revision_published = False
+    current_attempted = False
+    active_attempted = False
+    active_rollback_payload: dict[str, object] | None = None
     try:
-        _write_new_json(revision_path, _revision_payload(revision))
-    except FileExistsError as exc:
-        raise DatasetRegistryError(
-            "revision_exists",
-            f"Revision already exists: {revision.revision_id}",
-        ) from exc
-    _fsync_directory(revision_path.parent)
-    _atomic_write_json(dataset_path / "current.json", _pointer_payload(revision))
-    return revision
+        try:
+            _write_new_json(revision_path, _revision_payload(revision))
+        except FileExistsError as exc:
+            raise DatasetRegistryError(
+                "revision_exists",
+                f"Revision already exists: {revision.revision_id}",
+            ) from exc
+        revision_published = True
+        _fsync_directory(revision_path.parent)
+
+        current_attempted = True
+        _atomic_write_json(current_path, _pointer_payload(revision))
+
+        active_pointer = _read_optional_active_pointer(root_path)
+        desired_active_pointer = _active_pointer_payload(revision)
+        if active_pointer is not None and active_pointer["dataset_id"] == safe_dataset_id:
+            if active_pointer == previous_target_pointer:
+                active_attempted = True
+                active_rollback_payload = active_pointer
+                _atomic_write_json(active_path, desired_active_pointer)
+            elif active_pointer != desired_active_pointer:
+                raise DatasetRegistryError(
+                    "concurrent_dataset_update",
+                    "Active dataset pointer changed during append",
+                )
+        return revision
+    except Exception as exc:
+        rollback_errors: list[BaseException] = []
+        if active_attempted and active_rollback_payload is not None:
+            try:
+                _atomic_write_json(active_path, active_rollback_payload)
+            except BaseException as rollback_error:
+                rollback_errors.append(rollback_error)
+        if current_attempted:
+            try:
+                _atomic_write_json(current_path, _pointer_payload(state.current))
+            except BaseException as rollback_error:
+                rollback_errors.append(rollback_error)
+        if revision_published and not rollback_errors:
+            try:
+                revision_path.unlink()
+                _fsync_directory(revision_path.parent)
+            except BaseException as rollback_error:
+                rollback_errors.append(rollback_error)
+        if rollback_errors:
+            raise DatasetRegistryError(
+                "append_recovery_failed",
+                "Append failed and registry rollback was incomplete",
+            ) from exc
+        raise

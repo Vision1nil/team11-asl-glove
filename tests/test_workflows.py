@@ -1,33 +1,32 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
-from legacy_runtime_fixtures import build_legacy_runtime, load_legacy_expectations
+from motion_fixtures import (
+    TEST_CALIBRATION,
+    TEST_IMU_PROFILE_ID,
+    motion_packets,
+    motion_recording,
+    save_motion_classes,
+)
 
+import asl_glove.workflows as workflows_module
 from asl_glove.capture import CaptureProgress, CaptureSample, CaptureWindow
-from asl_glove.dataset import scan_dataset
-from asl_glove.features import LEAN_FULL_RANGE_ADC_PROFILE
+from asl_glove.dataset_registry import (
+    DatasetRegistryError,
+    activate_dataset,
+    append_recording,
+    create_dataset,
+    list_datasets,
+)
 from asl_glove.hub import SensorHub
-from asl_glove.lean import ALLOWED_LABELS, REQUIRED_SAMPLES
-from asl_glove.protocol import SensorPacket
-from asl_glove.recordings import Recording, save_recording
+from asl_glove.motion import MOTION_LABELS, MOTION_REQUIRED_SAMPLES
+from asl_glove.motion_dataset import scan_motion_dataset
+from asl_glove.motion_recordings import save_motion_recording
 from asl_glove.workflows import WorkflowCoordinator, WorkflowError
-
-
-def packets(offset: int = 0) -> tuple[SensorPacket, ...]:
-    return tuple(
-        SensorPacket(
-            schema_version=1,
-            boot_id=11,
-            sequence=index,
-            timestamp_ms=index * 100,
-            flex=tuple(250 + channel * 250 + offset + index for channel in range(5)),
-        )
-        for index in range(REQUIRED_SAMPLES)
-    )
 
 
 def window(offset: int = 0) -> CaptureWindow:
@@ -37,7 +36,13 @@ def window(offset: int = 0) -> CaptureWindow:
             received_at=index / 10,
             packet=packet,
         )
-        for index, packet in enumerate(packets(offset), start=1)
+        for index, packet in enumerate(
+            motion_packets(
+                flex_offset=offset,
+                motion_offset=offset,
+            ),
+            start=1,
+        )
     )
     return CaptureWindow(started_at=1.0, samples=samples)
 
@@ -48,9 +53,16 @@ class FakeCapture:
 
     async def capture_window(self, on_progress=None) -> CaptureWindow:  # type: ignore[no-untyped-def]
         if on_progress is not None:
-            await on_progress(CaptureProgress("countdown", 0, REQUIRED_SAMPLES, 500))
-            await on_progress(CaptureProgress("recording", 0, REQUIRED_SAMPLES, 3000))
-            await on_progress(CaptureProgress("recording", REQUIRED_SAMPLES, REQUIRED_SAMPLES, 0))
+            await on_progress(CaptureProgress("countdown", 0, MOTION_REQUIRED_SAMPLES, 500))
+            await on_progress(CaptureProgress("recording", 0, MOTION_REQUIRED_SAMPLES, 3000))
+            await on_progress(
+                CaptureProgress(
+                    "recording",
+                    MOTION_REQUIRED_SAMPLES,
+                    MOTION_REQUIRED_SAMPLES,
+                    0,
+                )
+            )
         return window(self.offset)
 
 
@@ -66,59 +78,92 @@ class BlockingCapture(FakeCapture):
         return await super().capture_window(on_progress)
 
 
-def seed_dataset(root: Path) -> None:
-    offsets = {"A": 0, "B": 900, "C": 1800}
-    for label in ALLOWED_LABELS:
-        for index in range(5):
-            save_recording(
-                Recording(
-                    recording_id=f"{label.lower()}-{index:02d}",
-                    session_id=f"session-{label.lower()}",
-                    label=label,
-                    calibration_id=LEAN_FULL_RANGE_ADC_PROFILE.calibration_id,
-                    started_at=datetime(2026, 7, 16, 20, index, tzinfo=UTC),
-                    packets=packets(offsets[label] + index * 5),
-                ),
-                root,
-            )
+def coordinator_for(
+    tmp_path: Path,
+    *,
+    capture: FakeCapture | None = None,
+) -> WorkflowCoordinator:
+    return WorkflowCoordinator(
+        hub=SensorHub(),
+        capture=capture or FakeCapture(),
+        data_root=tmp_path / "recordings",
+        dataset_root=tmp_path / "datasets",
+        model_root=tmp_path / "models",
+        profile=TEST_CALIBRATION,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
+    )
+
+
+def seed_managed_dataset(tmp_path: Path) -> None:
+    data_root = tmp_path / "recordings"
+    dataset_root = tmp_path / "datasets"
+    metadata = create_dataset(
+        dataset_root,
+        "Unified training set",
+        TEST_CALIBRATION,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
+    )
+    activate_dataset(
+        dataset_root,
+        metadata.dataset_id,
+        TEST_CALIBRATION,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
+    )
+    catalog = save_motion_classes(data_root)
+    for item in catalog.recordings:
+        append_recording(
+            dataset_root,
+            data_root,
+            metadata.dataset_id,
+            item.recording.recording_id,
+            TEST_CALIBRATION,
+            imu_profile_id=TEST_IMU_PROFILE_ID,
+        )
+    activate_dataset(
+        dataset_root,
+        metadata.dataset_id,
+        TEST_CALIBRATION,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
+    )
 
 
 @pytest.mark.anyio
-async def test_training_capture_saves_one_recording_and_refreshes_dataset(
+async def test_training_capture_saves_one_schema_v2_recording_and_refreshes_dataset(
     tmp_path: Path,
 ) -> None:
-    data_root = tmp_path / "recordings"
-    coordinator = WorkflowCoordinator(
-        hub=SensorHub(),
-        capture=FakeCapture(),
-        data_root=data_root,
-        model_root=tmp_path / "models",
-    )
+    coordinator = coordinator_for(tmp_path)
     await coordinator.initialize()
     session_id = await coordinator.create_session()
 
-    operation_id = await coordinator.start_training_capture(session_id, "A")
+    operation_id = await coordinator.start_training_capture(session_id, "MILK")
     await coordinator.wait_until_idle()
 
-    catalog = scan_dataset(data_root)
+    catalog = scan_motion_dataset(
+        tmp_path / "recordings",
+        TEST_CALIBRATION,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
+    )
     _, state = await coordinator.hub.snapshot()
     assert operation_id
-    assert catalog.counts == {"A": 1, "B": 0, "C": 0}
-    assert state["dataset"]["counts"] == {"A": 1, "B": 0, "C": 0}
+    assert catalog.counts == {
+        "A": 0,
+        "B": 0,
+        "C": 0,
+        "MILK": 1,
+        "NEUTRAL": 0,
+        "OTHER": 0,
+    }
+    assert len(catalog.recordings[0].features.values) == 330
+    assert state["dataset"]["counts"] == catalog.counts
     assert state["workflow"]["status"] == "success"
     assert state["workflow"]["operation_id"] == operation_id
     assert state["collection"]["active"] is False
 
 
 @pytest.mark.anyio
-async def test_only_one_capture_or_model_operation_can_run_at_once(tmp_path: Path) -> None:
+async def test_only_one_unified_operation_can_run_at_once(tmp_path: Path) -> None:
     capture = BlockingCapture()
-    coordinator = WorkflowCoordinator(
-        hub=SensorHub(),
-        capture=capture,
-        data_root=tmp_path / "recordings",
-        model_root=tmp_path / "models",
-    )
+    coordinator = coordinator_for(tmp_path, capture=capture)
     await coordinator.initialize()
     session_id = await coordinator.create_session()
     await coordinator.start_training_capture(session_id, "A")
@@ -134,84 +179,287 @@ async def test_only_one_capture_or_model_operation_can_run_at_once(tmp_path: Pat
 
 
 @pytest.mark.anyio
-async def test_training_then_prediction_runs_the_complete_model_path(tmp_path: Path) -> None:
-    data_root = tmp_path / "recordings"
-    model_root = tmp_path / "models"
-    seed_dataset(data_root)
-    coordinator = WorkflowCoordinator(
-        hub=SensorHub(),
-        capture=FakeCapture(offset=10),
-        data_root=data_root,
-        model_root=model_root,
-    )
+async def test_concurrent_sessions_publish_the_current_session_last(
+    tmp_path: Path,
+) -> None:
+    coordinator = coordinator_for(tmp_path)
+    await coordinator.initialize()
+    original_patch = coordinator.hub.patch_sections
+    second_patch_started = asyncio.Event()
+    session_patch_count = 0
+
+    async def delayed_patch(**sections: object) -> int:
+        nonlocal session_patch_count
+        collection = sections.get("collection")
+        if isinstance(collection, dict) and collection.get("session_id") is not None:
+            session_patch_count += 1
+            if session_patch_count == 1:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(second_patch_started.wait(), timeout=0.05)
+            else:
+                second_patch_started.set()
+        return await original_patch(**sections)  # type: ignore[arg-type]
+
+    coordinator.hub.patch_sections = delayed_patch  # type: ignore[method-assign]
+    first = asyncio.create_task(coordinator.create_session())
+    await asyncio.sleep(0)
+    second = asyncio.create_task(coordinator.create_session())
+
+    first_id, second_id = await asyncio.gather(first, second)
+    _, state = await coordinator.hub.snapshot()
+
+    assert first_id != second_id
+    assert state["collection"]["session_id"] == second_id
+    assert coordinator._session_id == second_id
+
+
+@pytest.mark.anyio
+async def test_training_capture_revalidates_session_inside_start_transition(
+    tmp_path: Path,
+) -> None:
+    coordinator = coordinator_for(tmp_path)
+    await coordinator.initialize()
+    first_session = await coordinator.create_session()
+    original_start = coordinator._start
+    start_entered = asyncio.Event()
+    allow_start = asyncio.Event()
+
+    async def delayed_start(*args: object, **kwargs: object) -> str:
+        start_entered.set()
+        await allow_start.wait()
+        return await original_start(*args, **kwargs)  # type: ignore[arg-type]
+
+    coordinator._start = delayed_start  # type: ignore[method-assign]
+    stale_capture = asyncio.create_task(coordinator.start_training_capture(first_session, "MILK"))
+    await start_entered.wait()
+    second_session = await coordinator.create_session()
+    allow_start.set()
+
+    with pytest.raises(WorkflowError) as caught:
+        await stale_capture
+
+    assert second_session != first_session
+    assert caught.value.code == "session_mismatch"
+
+
+@pytest.mark.anyio
+async def test_training_then_prediction_runs_the_complete_six_class_path(
+    tmp_path: Path,
+) -> None:
+    seed_managed_dataset(tmp_path)
+    coordinator = coordinator_for(tmp_path, capture=FakeCapture(offset=10))
     await coordinator.initialize()
 
     await coordinator.start_model_training()
     await coordinator.wait_until_idle()
 
-    assert (model_root / "current.json").is_file()
+    assert (tmp_path / "models" / "current.json").is_file()
     assert coordinator.model_payload()["status"] == "ready"
 
     await coordinator.start_prediction()
     await coordinator.wait_until_idle()
 
     _, state = await coordinator.hub.snapshot()
-    assert state["prediction"]["confirmed"] in {*ALLOWED_LABELS, "UNCERTAIN"}
+    assert state["prediction"]["confirmed"] in {*MOTION_LABELS, "UNCERTAIN"}
     assert state["prediction"]["score"] is not None
-    assert set(state["prediction"]["probabilities"]) == set(ALLOWED_LABELS)
+    assert set(state["prediction"]["probabilities"]) == set(MOTION_LABELS)
     assert state["workflow"]["status"] == "success"
 
 
 @pytest.mark.anyio
-async def test_model_training_requires_five_clean_recordings_per_class(
+async def test_model_training_requires_five_clean_recordings_for_all_six_classes(
     tmp_path: Path,
 ) -> None:
-    coordinator = WorkflowCoordinator(
-        hub=SensorHub(),
-        capture=FakeCapture(),
-        data_root=tmp_path / "recordings",
-        model_root=tmp_path / "models",
-    )
+    coordinator = coordinator_for(tmp_path)
     await coordinator.initialize()
 
     with pytest.raises(WorkflowError) as insufficient:
         await coordinator.start_model_training()
 
     assert insufficient.value.code == "insufficient_recordings"
+    assert all(label in str(insufficient.value) for label in MOTION_LABELS)
 
 
 @pytest.mark.anyio
-async def test_legacy_runtime_preserves_ready_status_and_prediction_payload(
+async def test_empty_runtime_bootstraps_one_identity_bound_unified_dataset(
     tmp_path: Path,
 ) -> None:
-    runtime = build_legacy_runtime(tmp_path / "legacy-runtime")
-    expected = load_legacy_expectations()
-    coordinator = WorkflowCoordinator(
-        hub=SensorHub(),
-        capture=FakeCapture(offset=expected["prediction"]["capture_offset"]),
-        data_root=runtime.recording_root,
-        model_root=runtime.model_root,
-    )
+    coordinator = coordinator_for(tmp_path)
+
     await coordinator.initialize()
 
-    model_payload = coordinator.model_payload()
-    assert [
-        model_payload["status"],
-        model_payload["code"],
-        model_payload["model_id"],
-        model_payload["stale"],
-    ] == expected["model"]["ready_status"]
-
-    await coordinator.start_prediction()
-    await coordinator.wait_until_idle()
-
+    datasets = coordinator.datasets_payload()
+    assert len(datasets["datasets"]) == 1
+    assert datasets["datasets"][0]["display_name"] == "Unified flex + gyro"
+    assert datasets["datasets"][0]["counts"] == {label: 0 for label in MOTION_LABELS}
     _, state = await coordinator.hub.snapshot()
-    assert state["prediction"]["confirmed"] == expected["prediction"]["label"]
-    assert state["prediction"]["candidate"] == expected["prediction"]["best_label"]
-    assert state["prediction"]["score"] == pytest.approx(
-        expected["prediction"]["confidence"], rel=0, abs=1e-15
+    assert state["workflow"]["available"] is True
+    assert state["calibration"]["calibration_id"] == TEST_CALIBRATION.calibration_id
+    assert state["calibration"]["imu_profile_id"] == TEST_IMU_PROFILE_ID
+
+
+@pytest.mark.anyio
+async def test_restart_recovers_one_interrupted_empty_unified_bootstrap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = coordinator_for(tmp_path)
+    real_activate = workflows_module.activate_dataset
+
+    def interrupt_activation(*args: object, **kwargs: object) -> None:
+        raise DatasetRegistryError(
+            "simulated_activation_failure",
+            "simulated interruption after dataset creation",
+        )
+
+    monkeypatch.setattr(workflows_module, "activate_dataset", interrupt_activation)
+    with pytest.raises(WorkflowError) as interrupted:
+        await coordinator.initialize()
+    registry = list_datasets(
+        tmp_path / "datasets",
+        TEST_CALIBRATION,
+        imu_profile_id=TEST_IMU_PROFILE_ID,
     )
-    assert state["prediction"]["probabilities"] == pytest.approx(
-        expected["prediction"]["probabilities"], rel=0, abs=1e-15
+    assert interrupted.value.code == "simulated_activation_failure"
+    assert len(registry.datasets) == 1
+    candidate = registry.datasets[0]
+    assert candidate.metadata.display_name == "Unified flex + gyro"
+    assert candidate.revision.recording_ids == ()
+    assert not (tmp_path / "datasets" / "active.json").exists()
+
+    monkeypatch.setattr(workflows_module, "activate_dataset", real_activate)
+    restarted = coordinator_for(tmp_path)
+    await restarted.initialize()
+
+    datasets = restarted.datasets_payload()
+    assert datasets["active_dataset_id"] == candidate.metadata.dataset_id
+    assert len(datasets["datasets"]) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "unsafe_state",
+    ["ambiguous", "nonempty", "issues", "wrong_name", "unmanaged"],
+)
+async def test_unsafe_unified_storage_refuses_automatic_bootstrap_with_stable_error(
+    tmp_path: Path,
+    unsafe_state: str,
+) -> None:
+    dataset_root = tmp_path / "datasets"
+    data_root = tmp_path / "recordings"
+    if unsafe_state == "ambiguous":
+        for _ in range(2):
+            create_dataset(
+                dataset_root,
+                "Unified flex + gyro",
+                TEST_CALIBRATION,
+                imu_profile_id=TEST_IMU_PROFILE_ID,
+            )
+    elif unsafe_state == "nonempty":
+        metadata = create_dataset(
+            dataset_root,
+            "Unified flex + gyro",
+            TEST_CALIBRATION,
+            imu_profile_id=TEST_IMU_PROFILE_ID,
+        )
+        recording = motion_recording()
+        save_motion_recording(recording, data_root)
+        append_recording(
+            dataset_root,
+            data_root,
+            metadata.dataset_id,
+            recording.recording_id,
+            TEST_CALIBRATION,
+            imu_profile_id=TEST_IMU_PROFILE_ID,
+        )
+    elif unsafe_state == "issues":
+        create_dataset(
+            dataset_root,
+            "Unified flex + gyro",
+            TEST_CALIBRATION,
+            imu_profile_id=TEST_IMU_PROFILE_ID,
+        )
+        (dataset_root / "unexpected.txt").write_text("unsafe", encoding="utf-8")
+    elif unsafe_state == "wrong_name":
+        create_dataset(
+            dataset_root,
+            "Not the bootstrap dataset",
+            TEST_CALIBRATION,
+            imu_profile_id=TEST_IMU_PROFILE_ID,
+        )
+    else:
+        save_motion_recording(motion_recording(), data_root)
+    coordinator = coordinator_for(tmp_path)
+
+    with pytest.raises(WorkflowError) as unsafe:
+        await coordinator.initialize()
+
+    assert unsafe.value.code == "unified_storage_unsafe"
+    assert str(unsafe.value) == (
+        "Isolated unified storage is ambiguous, non-empty, or invalid; refusing automatic bootstrap"
     )
-    assert state["workflow"]["status"] == "success"
+    assert not (dataset_root / "active.json").exists()
+
+
+def _assert_collection_cleared(state: dict[str, object]) -> None:
+    assert state["collection"] == {
+        "active": False,
+        "label": None,
+        "session_id": None,
+        "sample_count": 0,
+    }
+
+
+@pytest.mark.anyio
+async def test_creating_dataset_atomically_clears_collection_session(
+    tmp_path: Path,
+) -> None:
+    coordinator = coordinator_for(tmp_path)
+    await coordinator.initialize()
+    await coordinator.create_session()
+    before_version, _ = await coordinator.hub.snapshot()
+
+    await coordinator.create_named_dataset("Second dataset")
+
+    after_version, state = await coordinator.hub.snapshot()
+    assert after_version == before_version + 1
+    _assert_collection_cleared(state)
+
+
+@pytest.mark.anyio
+async def test_activating_dataset_atomically_clears_collection_session(
+    tmp_path: Path,
+) -> None:
+    coordinator = coordinator_for(tmp_path)
+    await coordinator.initialize()
+    first_id = coordinator.datasets_payload()["active_dataset_id"]
+    await coordinator.create_named_dataset("Second dataset")
+    await coordinator.create_session()
+    before_version, _ = await coordinator.hub.snapshot()
+
+    await coordinator.activate_named_dataset(first_id)
+
+    after_version, state = await coordinator.hub.snapshot()
+    assert after_version == before_version + 1
+    _assert_collection_cleared(state)
+
+
+@pytest.mark.anyio
+async def test_deleting_dataset_atomically_clears_collection_session(
+    tmp_path: Path,
+) -> None:
+    coordinator = coordinator_for(tmp_path)
+    await coordinator.initialize()
+    (tmp_path / "recordings").mkdir()
+    active = coordinator.datasets_payload()["datasets"][0]
+    await coordinator.create_session()
+    before_version, _ = await coordinator.hub.snapshot()
+
+    await coordinator.delete_named_dataset(
+        active["dataset_id"],
+        active["display_name"],
+    )
+
+    after_version, state = await coordinator.hub.snapshot()
+    assert after_version == before_version + 1
+    _assert_collection_cleared(state)
