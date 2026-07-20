@@ -1,7 +1,17 @@
 "use strict";
 
 const dashboard = window.GloveDashboard;
-const { objectValue, percent, phaseLabel, requestJson, sourceSummary, text, workflowSummary } = dashboard;
+const {
+  UNIFIED_LABELS,
+  captureReadiness,
+  objectValue,
+  percent,
+  phaseLabel,
+  requestJson,
+  sourceSummary,
+  text,
+  workflowSummary,
+} = dashboard;
 
 const elements = {
   connectionMarker: document.querySelector("#train-connection-marker"),
@@ -20,6 +30,9 @@ const elements = {
   countA: document.querySelector("#count-a"),
   countB: document.querySelector("#count-b"),
   countC: document.querySelector("#count-c"),
+  countMilk: document.querySelector("#count-milk"),
+  countNeutral: document.querySelector("#count-neutral"),
+  countOther: document.querySelector("#count-other"),
   datasetClean: document.querySelector("#dataset-clean-state"),
   datasetReadiness: document.querySelector("#dataset-readiness"),
   sensorReadiness: document.querySelector("#sensor-readiness"),
@@ -64,6 +77,15 @@ let models = [];
 let pendingDeletion = null;
 let lastWorkflowStatus = null;
 
+const countElements = {
+  A: elements.countA,
+  B: elements.countB,
+  C: elements.countC,
+  MILK: elements.countMilk,
+  NEUTRAL: elements.countNeutral,
+  OTHER: elements.countOther,
+};
+
 function setError(message = "") {
   elements.operationError.hidden = !message;
   text(elements.operationError, message, "");
@@ -75,14 +97,19 @@ function setRequestPending(pending, message = null) {
   render(latestState);
 }
 
+function artifactMutationsReady() {
+  return captureReadiness(latestState).ready;
+}
+
 function countsFrom(state) {
   const dataset = objectValue(state.dataset);
   const counts = objectValue(dataset.counts);
-  return {
-    A: Math.max(0, Number(counts.A) || 0),
-    B: Math.max(0, Number(counts.B) || 0),
-    C: Math.max(0, Number(counts.C) || 0),
-  };
+  return Object.fromEntries(
+    UNIFIED_LABELS.map((label) => [
+      label,
+      Math.max(0, Number(counts[label]) || 0),
+    ]),
+  );
 }
 
 function datasetSummary(state) {
@@ -92,12 +119,21 @@ function datasetSummary(state) {
   const reported = Object.keys(dataset).length > 0;
   const cleanValue = dataset.clean ?? dataset.is_clean;
   const clean = reported && (typeof cleanValue === "boolean" ? cleanValue : issues.length === 0);
+  const minimumPerClass = Math.max(
+    1,
+    Number(dataset.minimum_per_class) || 5,
+  );
   return {
+    active: Boolean(dataset.dataset_id),
     clean,
     counts,
     issueCount: Number(dataset.issue_count) || issues.length,
-    ready: clean && [counts.A, counts.B, counts.C].every((count) => count >= 5),
-    total: counts.A + counts.B + counts.C,
+    minimumPerClass,
+    ready:
+      clean &&
+      UNIFIED_LABELS.every((label) => counts[label] >= minimumPerClass),
+    total: UNIFIED_LABELS.reduce((sum, label) => sum + counts[label], 0),
+    target: UNIFIED_LABELS.length * minimumPerClass,
   };
 }
 
@@ -117,38 +153,66 @@ function modelSummary(state) {
   };
 }
 
-function renderConnection(state) {
+function renderConnection(state, readiness) {
   const source = sourceSummary(state);
-  elements.connectionMarker.dataset.state = source.live ? "live" : state.source?.connected ? "attention" : "offline";
+  elements.connectionMarker.dataset.state = readiness.ready
+    ? "live"
+    : state.source?.connected
+      ? "attention"
+      : "offline";
   text(elements.connectionStatus, source.status);
   text(elements.sourceMode, source.mode);
   elements.demoWarning.hidden = !source.simulated;
-  text(elements.sensorReadiness, source.live ? "Ready" : "Waiting");
-  return source;
+  if (readiness.ready) text(elements.sensorReadiness, "Ready");
+  else if (!readiness.workflowAvailable) text(elements.sensorReadiness, "Workflow unavailable");
+  else if (!readiness.sourceReady) text(elements.sensorReadiness, "Waiting for real sensor");
+  else if (!readiness.schemaReady) text(elements.sensorReadiness, "Schema v2 required");
+  else text(elements.sensorReadiness, "Waiting");
 }
 
-function renderCapture(state, workflow) {
+function renderCapture(state, workflow, readiness) {
   const total = workflow.totalSamples;
-  const samples = Math.min(total, workflow.sampleCount);
-  text(elements.capturePhase, phaseLabel(workflow.phase));
-  text(elements.captureCountdown, dashboard.countdownLabel(workflow));
+  const samples = readiness.ready ? Math.min(total, workflow.sampleCount) : 0;
+  text(
+    elements.capturePhase,
+    readiness.ready ? phaseLabel(workflow.phase) : "Unavailable",
+  );
+  text(
+    elements.captureCountdown,
+    readiness.ready ? dashboard.countdownLabel(workflow) : null,
+  );
   elements.captureProgress.max = total;
   elements.captureProgress.value = samples;
   elements.captureProgress.textContent = `${samples} of ${total} samples`;
   text(elements.captureSamples, `${samples} / ${total} samples`);
 
-  const sessionFromState = workflow.session_id || objectValue(state.collection).session_id;
-  if (sessionFromState) currentSessionId = sessionFromState;
-  text(elements.sessionId, currentSessionId, "No session");
-  text(elements.sessionReadiness, currentSessionId ? "Ready" : "Required");
+  if (!readiness.ready) {
+    currentSessionId = null;
+  } else {
+    const sessionFromState =
+      workflow.session_id || objectValue(state.collection).session_id;
+    currentSessionId = sessionFromState || null;
+  }
+  text(
+    elements.sessionId,
+    readiness.ready ? currentSessionId : null,
+    "No session",
+  );
+  text(
+    elements.sessionReadiness,
+    readiness.ready && currentSessionId ? "Ready" : "Required",
+  );
 }
 
 function renderDataset(state) {
   const dataset = datasetSummary(state);
-  text(elements.countA, dataset.counts.A);
-  text(elements.countB, dataset.counts.B);
-  text(elements.countC, dataset.counts.C);
-  text(elements.datasetReadiness, `${Math.min(dataset.total, 15)} / 15`);
+  UNIFIED_LABELS.forEach((label) => {
+    text(countElements[label], dataset.counts[label]);
+  });
+  text(
+    elements.datasetReadiness,
+    `${Math.min(dataset.total, dataset.target)} / ${dataset.target}`,
+  );
   if (!Object.keys(objectValue(state.dataset)).length) {
     text(elements.datasetClean, "Waiting for dataset status");
   } else if (!dataset.clean) {
@@ -183,18 +247,21 @@ function renderOperation(workflow) {
 
 function render(state) {
   latestState = objectValue(state);
-  const source = renderConnection(latestState);
+  const readiness = captureReadiness(latestState);
+  renderConnection(latestState, readiness);
   const workflow = workflowSummary(latestState);
-  renderCapture(latestState, workflow);
+  renderCapture(latestState, workflow, readiness);
   const dataset = renderDataset(latestState);
   renderModel(latestState);
   renderOperation(workflow);
 
   const busy = workflow.active || requestPending;
-  elements.createSession.disabled = busy;
-  elements.label.disabled = busy;
-  elements.record.disabled = busy || !source.live || !currentSessionId;
-  elements.trainModel.disabled = busy || !dataset.ready;
+  elements.createSession.disabled = busy || !readiness.ready || !dataset.active;
+  elements.label.disabled = busy || !readiness.ready;
+  elements.record.disabled =
+    busy || !readiness.ready || !dataset.active || !currentSessionId;
+  elements.trainModel.disabled =
+    busy || !readiness.ready || !dataset.active || !dataset.ready;
   renderManagement(busy);
 
   if (lastWorkflowStatus === "running" && workflow.status === "success") {
@@ -229,22 +296,29 @@ function renderManagement(busy = requestPending) {
   const activeModel = models.find((item) => item.active) || null;
   const dataset = selectedDataset();
   const model = selectedModel();
+  const mutationsBlocked = busy || !artifactMutationsReady();
 
   text(elements.activeDatasetName, activeDataset?.display_name, "No active dataset");
   text(elements.activeDatasetRevision, activeDataset?.revision_id, "—");
   text(elements.activeModelName, activeModel?.display_name, "No active model");
   elements.datasetSelector.disabled = busy || datasets.length === 0;
   elements.modelSelector.disabled = busy || models.length === 0;
-  elements.createDataset.disabled = busy || !elements.newDatasetName.value.trim();
-  elements.useDataset.disabled = busy || !dataset || dataset.active;
-  elements.deleteDataset.disabled = busy || !dataset;
-  elements.useModel.disabled = busy || !model || model.active || !model.activation_allowed;
+  elements.createDataset.disabled =
+    mutationsBlocked || !elements.newDatasetName.value.trim();
+  elements.useDataset.disabled = mutationsBlocked || !dataset || dataset.active;
+  elements.deleteDataset.disabled = mutationsBlocked || !dataset;
+  elements.useModel.disabled =
+    mutationsBlocked || !model || model.active || !model.activation_allowed;
   elements.renameModel.disabled =
-    busy ||
+    mutationsBlocked ||
     !model ||
     !elements.renameModelInput.value.trim() ||
     elements.renameModelInput.value.trim() === model.display_name;
-  elements.deleteModel.disabled = busy || !model;
+  elements.deleteModel.disabled = mutationsBlocked || !model;
+  elements.confirmDelete.disabled =
+    mutationsBlocked ||
+    !pendingDeletion ||
+    elements.confirmationInput.value !== pendingDeletion.expected;
   text(
     elements.savedModelsList,
     model
@@ -285,6 +359,7 @@ async function loadManagement() {
 }
 
 async function createDataset() {
+  if (!artifactMutationsReady()) return;
   const displayName = elements.newDatasetName.value.trim();
   if (!displayName) return;
   setRequestPending(true, "Creating and activating a fresh dataset…");
@@ -305,6 +380,7 @@ async function createDataset() {
 }
 
 async function useDataset() {
+  if (!artifactMutationsReady()) return;
   const dataset = selectedDataset();
   if (!dataset) return;
   setRequestPending(true, `Activating ${dataset.display_name}…`);
@@ -324,6 +400,7 @@ async function useDataset() {
 }
 
 async function useModel() {
+  if (!artifactMutationsReady()) return;
   const model = selectedModel();
   if (!model) return;
   setRequestPending(true, `Validating and activating ${model.model_id}…`);
@@ -342,6 +419,7 @@ async function useModel() {
 }
 
 async function renameModel() {
+  if (!artifactMutationsReady()) return;
   const model = selectedModel();
   const displayName = elements.renameModelInput.value.trim();
   if (!model || !displayName) return;
@@ -361,6 +439,7 @@ async function renameModel() {
 }
 
 function openDeletion(kind) {
+  if (!artifactMutationsReady()) return;
   const item = kind === "dataset" ? selectedDataset() : selectedModel();
   if (!item) return;
   const expected = kind === "dataset" ? item.display_name : item.model_id;
@@ -386,7 +465,13 @@ function closeDeletion() {
 }
 
 async function confirmDeletion() {
-  if (!pendingDeletion || elements.confirmationInput.value !== pendingDeletion.expected) return;
+  if (
+    !artifactMutationsReady() ||
+    !pendingDeletion ||
+    elements.confirmationInput.value !== pendingDeletion.expected
+  ) {
+    return;
+  }
   const { kind, id, expected } = pendingDeletion;
   setRequestPending(true, `Deleting ${kind}…`);
   try {
@@ -409,6 +494,8 @@ async function confirmDeletion() {
 }
 
 async function createSession() {
+  const dataset = datasetSummary(latestState);
+  if (!captureReadiness(latestState).ready || !dataset.active) return;
   setError();
   setRequestPending(true, "Creating a fresh recording session…");
   try {
@@ -425,7 +512,14 @@ async function createSession() {
 }
 
 async function recordGesture() {
-  if (!currentSessionId) return;
+  const dataset = datasetSummary(latestState);
+  if (
+    !currentSessionId ||
+    !captureReadiness(latestState).ready ||
+    !dataset.active
+  ) {
+    return;
+  }
   setError();
   setRequestPending(true, `Starting ${elements.label.value} recording…`);
   try {
@@ -443,6 +537,13 @@ async function recordGesture() {
 }
 
 async function trainModel() {
+  if (
+    !captureReadiness(latestState).ready ||
+    !datasetSummary(latestState).active ||
+    !datasetSummary(latestState).ready
+  ) {
+    return;
+  }
   setError();
   setRequestPending(true, "Starting model training…");
   try {
@@ -480,7 +581,9 @@ elements.deleteModel.addEventListener("click", () => openDeletion("model"));
 elements.cancelDelete.addEventListener("click", closeDeletion);
 elements.confirmationInput.addEventListener("input", () => {
   elements.confirmDelete.disabled =
-    !pendingDeletion || elements.confirmationInput.value !== pendingDeletion.expected;
+    !artifactMutationsReady() ||
+    !pendingDeletion ||
+    elements.confirmationInput.value !== pendingDeletion.expected;
 });
 elements.confirmDelete.addEventListener("click", confirmDeletion);
 document.addEventListener("keydown", (event) => {
@@ -490,6 +593,10 @@ document.addEventListener("keydown", (event) => {
 dashboard.subscribe(render, ({ link, message }) => {
   text(elements.linkStatus, message);
   document.body.dataset.dashboardLink = link;
+  if (link !== "connected") {
+    currentSessionId = null;
+    render({});
+  }
 });
 render({});
 dashboard.connect();

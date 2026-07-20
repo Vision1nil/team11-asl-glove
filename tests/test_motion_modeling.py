@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from motion_fixtures import motion_packets, save_motion_classes
+from motion_fixtures import TEST_CALIBRATION, motion_packets, save_motion_classes
 from sklearn.ensemble import RandomForestClassifier
 
 import asl_glove.motion_modeling as modeling_module
@@ -82,21 +82,26 @@ def test_training_fits_random_forests_with_one_330_value_row_per_recording(
     result = train_motion_model(catalog)
 
     assert len(instances) == 2
-    assert instances[0].fit_shapes == [(9, MOTION_FEATURE_COUNT)]
-    assert instances[0].predict_shapes == [(6, MOTION_FEATURE_COUNT)]
-    assert instances[1].fit_shapes == [(15, MOTION_FEATURE_COUNT)]
+    assert instances[0].fit_shapes == [(18, MOTION_FEATURE_COUNT)]
+    assert instances[0].predict_shapes == [(12, MOTION_FEATURE_COUNT)]
+    assert instances[1].fit_shapes == [(30, MOTION_FEATURE_COUNT)]
     assert result.model is instances[1]
+    assert result.calibration_id == catalog.calibration_id
+    assert result.imu_profile_id == catalog.imu_profile_id
+    assert result.metrics.labels == MOTION_LABELS == ("A", "B", "C", "MILK", "NEUTRAL", "OTHER")
+    assert len(result.metrics.per_class) == 6
+    assert tuple(len(row) for row in result.metrics.confusion_matrix) == (6, 6, 6, 6, 6, 6)
 
 
 @pytest.mark.parametrize(
     ("probabilities", "expected_label"),
     [
-        ((0.5999, 0.3001, 0.1), "UNCERTAIN"),
-        ((0.60, 0.30, 0.10), "MILK"),
+        ((0.5999, 0.1001, 0.1, 0.1, 0.05, 0.05), "UNCERTAIN"),
+        ((0.60, 0.10, 0.10, 0.10, 0.05, 0.05), "A"),
     ],
 )
 def test_prediction_uses_the_exact_330_shape_and_inclusive_confidence_threshold(
-    probabilities: tuple[float, float, float],
+    probabilities: tuple[float, ...],
     expected_label: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -105,7 +110,10 @@ def test_prediction_uses_the_exact_330_shape_and_inclusive_confidence_threshold(
         np.asarray(
             [
                 [0.0] * MOTION_FEATURE_COUNT,
-                [0.5] * MOTION_FEATURE_COUNT,
+                [0.2] * MOTION_FEATURE_COUNT,
+                [0.4] * MOTION_FEATURE_COUNT,
+                [0.6] * MOTION_FEATURE_COUNT,
+                [0.8] * MOTION_FEATURE_COUNT,
                 [1.0] * MOTION_FEATURE_COUNT,
             ]
         ),
@@ -119,22 +127,31 @@ def test_prediction_uses_the_exact_330_shape_and_inclusive_confidence_threshold(
 
     monkeypatch.setattr(estimator, "predict_proba", probabilities_for)
 
-    result = predict_motion_window(estimator, motion_packets())
+    result = predict_motion_window(estimator, motion_packets(), TEST_CALIBRATION)
 
     assert PREDICTION_CONFIDENCE_THRESHOLD == 0.60
     assert received_shapes == [(1, MOTION_FEATURE_COUNT)]
     assert result.label == expected_label
-    assert result.best_label == "MILK"
+    assert result.best_label == "A"
     assert result.confidence == pytest.approx(probabilities[0])
 
 
 def test_training_requires_five_whole_recordings_per_class(tmp_path: Path) -> None:
     catalog = save_motion_classes(
         tmp_path,
-        {"MILK": 5, "NEUTRAL": 5, "OTHER": 4},
+        {"A": 5, "B": 5, "C": 5, "MILK": 5, "NEUTRAL": 5, "OTHER": 4},
     )
 
     with pytest.raises(MotionModelError) as insufficient:
         split_motion_dataset(catalog)
 
     assert insufficient.value.code == "insufficient_recordings"
+
+
+def test_training_rejects_catalog_identity_that_does_not_bind_features(tmp_path: Path) -> None:
+    catalog = save_motion_classes(tmp_path)
+
+    with pytest.raises(MotionModelError) as mismatch:
+        split_motion_dataset(replace(catalog, calibration_id="different"))
+
+    assert mismatch.value.code == "dataset_issues"

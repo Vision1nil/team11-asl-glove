@@ -12,7 +12,6 @@ from typing import Literal
 from asl_glove.hub import SensorHub
 from asl_glove.lean import ALLOWED_LABELS, REQUIRED_SAMPLES
 from asl_glove.packet_feed import (
-    FORWARD_DELTA_LIMIT,
     PacketEnvelope,
     PacketFeed,
     PacketFeedClosed,
@@ -26,7 +25,11 @@ from asl_glove.protocol import (
     SensorPacketError,
     parse_sensor_packet,
 )
-from asl_glove.sources import MotionCapturePreparer, SensorSourceError
+from asl_glove.sources import (
+    MotionCapturePreparer,
+    SensorSourceError,
+    is_strictly_forward_uint32,
+)
 
 COUNTDOWN_S = 0.5
 CAPTURE_S = 3.0
@@ -76,7 +79,11 @@ class CaptureWindow:
 @dataclass(frozen=True, slots=True)
 class _ReadySnapshot:
     packet: SensorPacket
+    malformed_packets: int
+    missing_packets: int
+    duplicate_packets: int
     out_of_order_packets: int
+    restarts: int
 
 
 def validate_training_label(label: object) -> str:
@@ -160,7 +167,8 @@ class CaptureController:
                 ready_before_countdown,
                 not_before=countdown_started_at,
             )
-        await self._ready_snapshot()
+        ready_after_countdown = await self._ready_snapshot()
+        self._raise_if_transport_changed(ready_after_countdown, ready_before_countdown)
 
         try:
             cursor = await self._feed.mark()
@@ -172,6 +180,7 @@ class CaptureController:
             CaptureProgress("recording", 0, REQUIRED_SAMPLES, int(CAPTURE_S * 1000)),
         )
         baseline = await self._ready_snapshot()
+        self._raise_if_transport_changed(baseline, ready_before_countdown)
         capture_start = self._monotonic()
 
         samples: list[CaptureSample] = []
@@ -183,7 +192,7 @@ class CaptureController:
                 remaining = timeout_at - self._monotonic()
                 if remaining <= 0:
                     ready = await self._ready_snapshot()
-                    self._raise_if_new_out_of_order(ready, baseline)
+                    self._raise_if_transport_changed(ready, ready_before_countdown)
                     raise self._timeout_error()
 
                 try:
@@ -202,16 +211,17 @@ class CaptureController:
                     ) from exc
                 except TimeoutError as exc:
                     ready = await self._ready_snapshot()
-                    self._raise_if_new_out_of_order(ready, baseline)
+                    self._raise_if_transport_changed(ready, ready_before_countdown)
                     raise self._timeout_error() from exc
 
                 ready = await self._ready_snapshot()
-                self._raise_if_new_out_of_order(ready, baseline)
+                self._raise_if_transport_changed(ready, ready_before_countdown)
                 cursor = envelope.cursor
                 current = envelope.packet
 
                 if current.schema_version != self._required_schema_version:
                     raise self._schema_mismatch_error()
+                current = self._validated_selected_packet(current)
                 if current.boot_id != previous.boot_id:
                     raise CaptureError(
                         "esp32_restarted",
@@ -223,21 +233,22 @@ class CaptureController:
                         "The ESP32 capture token changed during capture; start again.",
                     )
 
-                sequence_delta = (current.sequence - previous.sequence) & UINT32_MAX
-                if sequence_delta == 0:
-                    continue
-                if sequence_delta > FORWARD_DELTA_LIMIT:
+                if not is_strictly_forward_uint32(
+                    previous.sequence,
+                    current.sequence,
+                ):
                     raise CaptureError(
                         "sequence_backward",
-                        "Sensor packet order moved backward; "
+                        "Sensor packet sequence did not move forward; "
                         "check the USB connection and try again.",
                     )
-                sequence_rolled_over = current.sequence < previous.sequence
-                timestamp_rolled_over = current.timestamp_ms < previous.timestamp_ms
-                if sequence_rolled_over or timestamp_rolled_over:
+                if not is_strictly_forward_uint32(
+                    previous.timestamp_ms,
+                    current.timestamp_ms,
+                ):
                     raise CaptureError(
-                        "counter_rollover",
-                        "An ESP32 counter rolled over during capture; start the capture again.",
+                        "timestamp_backward",
+                        "Sensor packet time did not move forward; check the ESP32 and try again.",
                     )
 
                 samples.append(
@@ -259,6 +270,8 @@ class CaptureController:
                 )
                 break
 
+        final_ready = await self._ready_snapshot()
+        self._raise_if_transport_changed(final_ready, ready_before_countdown)
         return CaptureWindow(started_at=capture_start, samples=tuple(samples))
 
     async def _prepare_motion_capture(
@@ -332,6 +345,11 @@ class CaptureController:
                 "sensor_disconnected",
                 "Connect the ESP32 over USB before starting a capture.",
             )
+        if source.get("simulated") is not False:
+            raise CaptureError(
+                "sensor_simulated",
+                "Use the real ESP32 USB sensor source before starting a capture.",
+            )
         if source.get("stale") is not False:
             raise CaptureError(
                 "sensor_stale",
@@ -378,15 +396,52 @@ class CaptureController:
             raise self._schema_mismatch_error()
 
         transport = state.get("transport")
-        out_of_order_packets = 0
-        if isinstance(transport, Mapping):
-            candidate = transport.get("out_of_order_packets")
-            if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate >= 0:
-                out_of_order_packets = candidate
+        if not isinstance(transport, Mapping):
+            raise self._transport_invalid_error()
+        counters: dict[str, int] = {}
+        for field in (
+            "malformed_packets",
+            "missing_packets",
+            "duplicate_packets",
+            "out_of_order_packets",
+            "restarts",
+        ):
+            candidate = transport.get(field)
+            if isinstance(candidate, bool) or not isinstance(candidate, int) or candidate < 0:
+                raise self._transport_invalid_error()
+            counters[field] = candidate
         return _ReadySnapshot(
             packet=packet,
-            out_of_order_packets=out_of_order_packets,
+            malformed_packets=counters["malformed_packets"],
+            missing_packets=counters["missing_packets"],
+            duplicate_packets=counters["duplicate_packets"],
+            out_of_order_packets=counters["out_of_order_packets"],
+            restarts=counters["restarts"],
         )
+
+    @staticmethod
+    def _validated_selected_packet(packet: SensorPacket) -> SensorPacket:
+        try:
+            payload: dict[str, object] = {
+                "schema_version": packet.schema_version,
+                "boot_id": packet.boot_id,
+                "sequence": packet.sequence,
+                "timestamp_ms": packet.timestamp_ms,
+                "flex": list(packet.flex),
+            }
+            if packet.schema_version == MOTION_SCHEMA_VERSION:
+                payload |= {
+                    "message_type": "sample",
+                    "capture_id": packet.capture_id,
+                    "gyro_mdps": list(packet.gyro_mdps or ()),
+                    "angle_mdeg": list(packet.angle_mdeg or ()),
+                }
+            return parse_sensor_packet(json.dumps(payload, separators=(",", ":")))
+        except (TypeError, ValueError, SensorPacketError) as exc:
+            raise CaptureError(
+                "sensor_packet_invalid",
+                "A selected sensor packet was malformed; check the ESP32 and try again.",
+            ) from exc
 
     def _schema_mismatch_error(self) -> CaptureError:
         return CaptureError(
@@ -396,16 +451,53 @@ class CaptureController:
         )
 
     @staticmethod
-    def _raise_if_new_out_of_order(
+    def _transport_invalid_error() -> CaptureError:
+        return CaptureError(
+            "sensor_transport_invalid",
+            "Sensor transport counters are invalid; restart the R4 service and try again.",
+        )
+
+    @staticmethod
+    def _raise_if_transport_changed(
         current: _ReadySnapshot,
         baseline: _ReadySnapshot,
     ) -> None:
-        if current.out_of_order_packets > baseline.out_of_order_packets:
-            raise CaptureError(
+        counter_errors = (
+            (
+                "missing_packets",
+                "packet_loss",
+                "Sensor packets were lost during capture; check USB and start again.",
+            ),
+            (
+                "duplicate_packets",
+                "duplicate_packet",
+                "A duplicate sensor packet arrived during capture; start again.",
+            ),
+            (
+                "out_of_order_packets",
                 "sequence_backward",
                 "Sensor packet order moved backward during capture; "
                 "check the USB connection and start again.",
-            )
+            ),
+            (
+                "malformed_packets",
+                "malformed_packet",
+                "A malformed sensor packet arrived during capture; "
+                "check the ESP32 and start again.",
+            ),
+            (
+                "restarts",
+                "esp32_restarted",
+                "The ESP32 restarted during capture; hold the gesture and start again.",
+            ),
+        )
+        for field, code, message in counter_errors:
+            current_value = getattr(current, field)
+            baseline_value = getattr(baseline, field)
+            if current_value < baseline_value:
+                raise CaptureController._transport_invalid_error()
+            if current_value > baseline_value:
+                raise CaptureError(code, message)
 
     @staticmethod
     async def _emit(

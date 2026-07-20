@@ -10,7 +10,7 @@
     <script src="/static/motion.js" defer></script>
   </head>
   <body class="workflow-page motion-page">
-    <a class="skip-link" href="#main-content">Skip to wrist-motion controls</a>
+    <a class="skip-link" href="#main-content">Skip to wrist-motion values</a>
     <header class="masthead workflow-masthead">
       <div class="identity-block">
         <p class="eyebrow">TEAM 11 · SCHEMA V2</p>
@@ -23,7 +23,7 @@
         <a href="/motion" aria-current="page">Motion</a>
         <a href="/captions">Captions</a>
       </nav>
-      <div class="connection-block workflow-connection" aria-live="polite">
+      <div class="connection-block workflow-connection">
         <span class="status-marker" id="motion-connection-marker" data-state="offline"></span>
         <div>
           <strong id="motion-connection-status">Sensor not connected</strong>
@@ -32,107 +32,48 @@
       </div>
     </header>
 
-    <main class="workflow-shell motion-shell" id="main-content">
-      <section class="operator-deck" aria-labelledby="motion-workbench-title">
-        <div class="runline">
+    <main class="motion-instrument" id="main-content">
+      <section class="motion-values" aria-labelledby="motion-values-title">
+        <div class="motion-values-heading">
           <div>
-            <p class="section-index">WRIST-MOTION WORKBENCH</p>
-            <h2 id="motion-workbench-title">Button-driven capture</h2>
+            <p class="section-index">LIVE TELEMETRY</p>
+            <h2 id="motion-values-title">Wrist motion values</h2>
           </div>
-          <p class="quiet-status" id="motion-availability">Checking real serial configuration</p>
+          <p class="quiet-status">Values appear only from a fresh, real schema-v2 sensor stream.</p>
         </div>
-
-        <section class="session-strip" aria-labelledby="motion-session-title">
-          <div>
-            <p class="field-kicker" id="motion-session-title">Current motion session</p>
-            <strong id="motion-session-id">No session</strong>
-          </div>
-          <button class="button-secondary fit-button" type="button" id="motion-session-button">
-            Create session
-          </button>
-        </section>
-
-        <section class="capture-bench" aria-labelledby="motion-capture-title">
-          <header class="capture-heading">
-            <div>
-              <p class="section-index">01 / RECORD</p>
-              <h2 id="motion-capture-title">Capture one reset-bound window</h2>
-            </div>
-            <div class="phase-readout" aria-live="polite" aria-atomic="true">
-              <span id="motion-phase">Ready</span>
-              <strong id="motion-countdown">—</strong>
-            </div>
-          </header>
-
-          <div class="capture-controls">
-            <div class="label-field">
-              <label for="motion-label">Motion label</label>
-              <select id="motion-label" name="label">
-                <option value="MILK">MILK</option>
-                <option value="NEUTRAL">NEUTRAL</option>
-                <option value="OTHER">OTHER</option>
-              </select>
-            </div>
-            <button class="button-primary record-button" type="button" id="motion-record-button" disabled>
-              Record motion
-            </button>
-          </div>
-
-          <div class="capture-meter">
-            <div class="meter-labels">
-              <span>Capture progress</span>
-              <span id="motion-sample-count">0 / 30 samples</span>
-            </div>
-            <progress id="motion-progress" max="30" value="0">0 of 30 samples</progress>
-          </div>
-        </section>
-
-        <section class="model-bench motion-actions" aria-labelledby="motion-model-title">
-          <div>
-            <p class="section-index">02 / TRAIN + TEST</p>
-            <h2 id="motion-model-title">330-feature Random Forest</h2>
-            <p class="supporting-copy">
-              Training uses thirty timesteps of five flex, three gyro, and three relative-angle values.
-            </p>
-          </div>
-          <div class="motion-button-stack">
-            <button class="button-primary fit-button" type="button" id="motion-train-button" disabled>
-              Train motion model
-            </button>
-            <button class="button-secondary fit-button" type="button" id="motion-predict-button" disabled>
-              Start prediction
-            </button>
-          </div>
-        </section>
-
-        <p id="motion-error" class="error-copy" role="alert" aria-live="assertive" hidden></p>
+        <div class="motion-table-wrap" tabindex="0">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Sensor axis</th>
+                <th scope="col">Angular velocity (deg/s)</th>
+                <th scope="col">Relative angle (deg)</th>
+                <th scope="col">Acceleration (g)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">X</th>
+                <td id="motion-gyro-x">—</td>
+                <td id="motion-angle-x">—</td>
+                <td id="motion-accel-x">—</td>
+              </tr>
+              <tr>
+                <th scope="row">Y</th>
+                <td id="motion-gyro-y">—</td>
+                <td id="motion-angle-y">—</td>
+                <td id="motion-accel-y">—</td>
+              </tr>
+              <tr>
+                <th scope="row">Z</th>
+                <td id="motion-gyro-z">—</td>
+                <td id="motion-angle-z">—</td>
+                <td id="motion-accel-z">—</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </section>
-
-      <aside class="workflow-rail" aria-label="Wrist-motion status">
-        <section class="rail-panel prediction-panel">
-          <p class="section-index">LATEST RESULT</p>
-          <div class="confirmed-output" id="motion-result" aria-live="polite">—</div>
-          <dl class="stacked-metrics">
-            <div><dt>Confidence</dt><dd id="motion-confidence">—</dd></div>
-            <div><dt>Model</dt><dd id="motion-model-status">Not trained</dd></div>
-          </dl>
-        </section>
-
-        <section class="rail-panel">
-          <p class="section-index">RECORDINGS</p>
-          <dl class="stacked-metrics">
-            <div><dt>MILK</dt><dd id="motion-count-milk">0</dd></div>
-            <div><dt>NEUTRAL</dt><dd id="motion-count-neutral">0</dd></div>
-            <div><dt>OTHER</dt><dd id="motion-count-other">0</dd></div>
-          </dl>
-        </section>
-
-        <section class="rail-panel">
-          <p class="section-index">RESET CONTRACT</p>
-          <p class="panel-state">Every button press begins with a neutral gyro reset.</p>
-          <p class="panel-detail">Timing and all thirty samples are owned by the R4 service.</p>
-        </section>
-      </aside>
     </main>
 
     <footer class="page-footer">

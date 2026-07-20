@@ -14,18 +14,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from asl_glove.dataset import scan_dataset
 from asl_glove.features import LEAN_FULL_RANGE_ADC_PROFILE
 from asl_glove.lean import ALLOWED_LABELS, REQUIRED_SAMPLES
-from asl_glove.model_artifacts import publish_model
-from asl_glove.modeling import train_model
 from asl_glove.protocol import SensorPacket
 from asl_glove.recordings import Recording, save_recording
 
-ACTIVE_MODEL_ID = "legacy-model-active"
 MUTATED_RECORDING_ID = "legacy-a-00"
 REMOVED_RECORDING_ID = "legacy-c-04"
-PREDICTION_CAPTURE_OFFSET = 10
 EXPECTED_PATH = Path(__file__).parent / "fixtures" / "legacy_runtime" / "expected.json"
 
 
@@ -33,8 +28,6 @@ EXPECTED_PATH = Path(__file__).parent / "fixtures" / "legacy_runtime" / "expecte
 class LegacyRuntime:
     root: Path
     recording_root: Path
-    model_root: Path
-    prediction_packets: tuple[SensorPacket, ...]
 
 
 def _packets(offset: int) -> tuple[SensorPacket, ...]:
@@ -51,9 +44,8 @@ def _packets(offset: int) -> tuple[SensorPacket, ...]:
 
 
 def build_legacy_runtime(root: Path) -> LegacyRuntime:
-    """Create synthetic recordings plus one active schema-v1 model artifact."""
+    """Create only the synthetic schema-v1 recordings used by feature tests."""
     recording_root = root / "recordings"
-    model_root = root / "models"
     offsets = {"A": 0, "B": 900, "C": 1800}
 
     for label in ALLOWED_LABELS:
@@ -70,19 +62,9 @@ def build_legacy_runtime(root: Path) -> LegacyRuntime:
                 recording_root,
             )
 
-    catalog = scan_dataset(recording_root).require_clean()
-    result = train_model(catalog)
-    publish_model(
-        result,
-        model_root,
-        model_id=ACTIVE_MODEL_ID,
-        created_at=datetime(2026, 7, 17, 13, 0, tzinfo=UTC),
-    )
     return LegacyRuntime(
         root=root,
         recording_root=recording_root,
-        model_root=model_root,
-        prediction_packets=_packets(PREDICTION_CAPTURE_OFFSET),
     )
 
 

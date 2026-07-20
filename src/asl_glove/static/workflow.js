@@ -1,6 +1,7 @@
 "use strict";
 
 window.GloveDashboard = (() => {
+  const UNIFIED_LABELS = Object.freeze(["A", "B", "C", "MILK", "NEUTRAL", "OTHER"]);
   const listeners = new Set();
   const statusListeners = new Set();
   let socket = null;
@@ -93,6 +94,7 @@ window.GloveDashboard = (() => {
 
   function scheduleReconnect() {
     if (reconnectTimer !== null) return;
+    publishState({});
     publishStatus("reconnecting", "Dashboard link lost. Reconnecting to the R4 service…");
     reconnectTimer = window.setTimeout(() => {
       reconnectTimer = null;
@@ -112,6 +114,7 @@ window.GloveDashboard = (() => {
       try {
         publishState(JSON.parse(event.data));
       } catch (_error) {
+        publishState({});
         publishStatus("invalid", "The R4 sent an unreadable dashboard update.");
       }
     });
@@ -137,6 +140,23 @@ window.GloveDashboard = (() => {
       status: live ? "Sensor stream live" : source.connected ? "Sensor stream stale" : "Sensor not connected",
       mode: source.simulated ? "DEMO / GENERATED" : `${String(source.name || "serial").toUpperCase()} / REAL`,
       error: source.last_error || "",
+    };
+  }
+
+  function captureReadiness(state) {
+    const source = objectValue(state.source);
+    const packet = objectValue(state.packet);
+    const workflow = objectValue(state.workflow);
+    const sourceReady = Boolean(
+      source.connected && !source.stale && !source.simulated,
+    );
+    const schemaReady = packet.schema_version === 2;
+    const workflowAvailable = workflow.available === true;
+    return {
+      ready: sourceReady && schemaReady && workflowAvailable,
+      sourceReady,
+      schemaReady,
+      workflowAvailable,
     };
   }
 
@@ -178,8 +198,8 @@ window.GloveDashboard = (() => {
       idle: "Ready",
       starting: "Starting",
       queued: "Queued",
-      countdown: "Get ready",
-      recording: "Hold gesture",
+      countdown: "Reset gyro bias",
+      recording: "Perform gesture",
       saving: "Saving recording",
       training: "Training model",
       classifying: "Classifying gesture",
@@ -194,13 +214,17 @@ window.GloveDashboard = (() => {
 
   function countdownLabel(workflow) {
     const remaining = workflow.countdown_remaining_ms ?? workflow.remaining_ms;
-    if (workflow.phase !== "countdown") return workflow.phase === "recording" ? "HOLD" : "—";
+    if (workflow.phase !== "countdown") {
+      return workflow.phase === "recording" ? "PERFORM" : "—";
+    }
     if (remaining === null || remaining === undefined) return "READY";
     return `${Math.max(0, Math.ceil(finiteNumber(remaining) / 100) / 10).toFixed(1)} s`;
   }
 
   return {
     ApiError,
+    UNIFIED_LABELS,
+    captureReadiness,
     clamp,
     connect,
     countdownLabel,

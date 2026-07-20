@@ -86,6 +86,9 @@ def test_training_dashboard_contains_the_complete_lean_workflow() -> None:
         "count-a",
         "count-b",
         "count-c",
+        "count-milk",
+        "count-neutral",
+        "count-other",
         "dataset-clean-state",
         "train-model-button",
         "model-status",
@@ -96,13 +99,16 @@ def test_training_dashboard_contains_the_complete_lean_workflow() -> None:
     ):
         assert f'id="{element_id}"' in html
 
-    assert '<option value="A">A</option>' in html
-    assert '<option value="B">B</option>' in html
-    assert '<option value="C">C</option>' in html
+    for label in ("A", "B", "C", "MILK", "NEUTRAL", "OTHER"):
+        assert f'<option value="{label}">{label}</option>' in html
     assert 'href="/train"' in html
     assert 'href="/predict"' in html
     assert 'href="/captions"' in html
     assert 'aria-live="' in html
+    assert "Keep your wrist neutral while the ESP32 resets gyro bias." in html
+    assert "perform the selected gesture or motion for 3 seconds" in html
+    assert "steady hold" not in html.lower()
+    assert "hand shape" not in html.lower()
 
 
 def test_prediction_dashboard_contains_server_driven_result_workflow() -> None:
@@ -122,15 +128,24 @@ def test_prediction_dashboard_contains_server_driven_result_workflow() -> None:
         "probability-a",
         "probability-b",
         "probability-c",
+        "probability-milk",
+        "probability-neutral",
+        "probability-other",
         "prediction-error",
     ):
         assert f'id="{element_id}"' in html
 
     assert "UNCERTAIN" in html
+    for label in ("A", "B", "C", "MILK", "NEUTRAL", "OTHER"):
+        assert f"<dt>{label}</dt>" in html
     assert 'href="/train"' in html
     assert 'href="/predict"' in html
     assert 'href="/captions"' in html
     assert 'aria-live="' in html
+    assert "Keep your wrist neutral while the ESP32 resets gyro bias." in html
+    assert "perform the gesture or motion you want to classify for 3 seconds" in html
+    assert "steady hold" not in html.lower()
+    assert "hand shape" not in html.lower()
 
 
 def test_workflow_javascript_uses_exact_rest_endpoints_and_server_state() -> None:
@@ -151,7 +166,30 @@ def test_workflow_javascript_uses_exact_rest_endpoints_and_server_state() -> Non
     combined = "\n".join((shared, training, prediction))
     assert "setInterval" not in combined
     assert "500 ms" not in combined
-    assert "3 second" not in combined.lower()
+    assert "/api/motion/" not in combined
+    assert "CAPTURE_START" not in combined
+    assert "steady hold" not in combined.lower()
+    assert "hand shape" not in combined.lower()
+
+
+def test_workflow_javascript_requires_real_fresh_schema_v2_and_available_workflow() -> None:
+    shared = read_asset("workflow.js")
+    training = read_asset("train.js")
+    prediction = read_asset("predict.js")
+
+    assert (
+        'const UNIFIED_LABELS = Object.freeze(["A", "B", "C", "MILK", "NEUTRAL", "OTHER"])'
+        in shared
+    )
+    assert "source.connected && !source.stale" in shared
+    assert "!source.simulated" in shared
+    assert "packet.schema_version === 2" in shared
+    assert "workflow.available === true" in shared
+    assert "captureReadiness" in training
+    assert "captureReadiness" in prediction
+    assert "render({})" in training
+    assert "render({})" in prediction
+    assert "publishState({})" in shared
 
 
 def test_workflow_javascript_matches_the_backend_broadcast_contract() -> None:
@@ -192,13 +230,34 @@ def test_training_and_prediction_pages_are_offline_accessible_and_responsive() -
     assert "prefers-reduced-motion" in css
 
 
-def test_wrist_motion_page_is_offline_and_uses_server_owned_capture_timing() -> None:
+def test_wrist_motion_page_is_a_values_only_schema_v2_instrument() -> None:
     html = read_asset("motion.html")
     javascript = read_asset("motion.js")
 
     for element_id in (
         "motion-connection-status",
         "motion-source-mode",
+        "motion-gyro-x",
+        "motion-gyro-y",
+        "motion-gyro-z",
+        "motion-angle-x",
+        "motion-angle-y",
+        "motion-angle-z",
+        "motion-accel-x",
+        "motion-accel-y",
+        "motion-accel-z",
+    ):
+        assert f'id="{element_id}"' in html
+
+    assert "<table" in html
+    for heading in (
+        "Sensor axis",
+        "Angular velocity (deg/s)",
+        "Relative angle (deg)",
+        "Acceleration (g)",
+    ):
+        assert heading in html
+    for removed_id in (
         "motion-session-button",
         "motion-session-id",
         "motion-label",
@@ -211,27 +270,20 @@ def test_wrist_motion_page_is_offline_and_uses_server_owned_capture_timing() -> 
         "motion-sample-count",
         "motion-result",
         "motion-confidence",
+        "motion-model-status",
+        "motion-count-milk",
+        "motion-count-neutral",
+        "motion-count-other",
         "motion-error",
     ):
-        assert f'id="{element_id}"' in html
-    for label in ("MILK", "NEUTRAL", "OTHER"):
-        assert f'<option value="{label}">' in html
-    for endpoint in (
-        "/api/motion/sessions",
-        "/api/motion/captures/training",
-        "/api/motion/model/train",
-        "/api/motion/captures/prediction",
-    ):
-        assert endpoint in javascript
+        assert f'id="{removed_id}"' not in html
+
     combined = html + javascript
     assert re.search(r"https?://", combined, flags=re.IGNORECASE) is None
-    assert "setInterval" not in javascript
-    assert "setTimeout" not in javascript
-    assert "500 ms" not in javascript
-    assert "3 second" not in javascript.lower()
     assert "window.GloveDashboard" in javascript
-    assert "packet.schema_version === 2" in javascript
-    assert "if (motion.session_id)" not in javascript
+    assert "/api/motion/" not in javascript
+    assert "CAPTURE_START" not in javascript
+    assert "requestJson" not in javascript
 
 
 def test_caption_dashboard_has_one_explicit_accessible_control_and_live_regions() -> None:

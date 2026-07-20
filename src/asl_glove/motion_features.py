@@ -5,15 +5,17 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from asl_glove.calibration import CalibrationError, CalibrationProfile
 from asl_glove.motion import MOTION_FEATURE_COUNT, MOTION_REQUIRED_SAMPLES
 from asl_glove.motion_recordings import (
     MotionRecording,
     MotionRecordingError,
     validate_motion_packets,
 )
-from asl_glove.protocol import ADC_MAX, SensorPacket
+from asl_glove.protocol import SensorPacket
 
-MOTION_FEATURE_SCHEMA_VERSION = 1
+MOTION_FEATURE_SCHEMA_NAME = "unified-window-v2"
+MOTION_FEATURE_SCHEMA_VERSION = 2
 MOTION_FEATURE_CHANNELS = (
     "thumb_norm",
     "index_norm",
@@ -43,6 +45,8 @@ class MotionRecordingFeatures:
     recording_id: str
     session_id: str
     label: str
+    calibration_id: str
+    imu_profile_id: str
     sample_count: int
     values: tuple[float, ...]
     feature_schema_version: int = MOTION_FEATURE_SCHEMA_VERSION
@@ -50,8 +54,9 @@ class MotionRecordingFeatures:
 
 def extract_motion_window_features(
     packets: Sequence[SensorPacket],
+    profile: CalibrationProfile,
 ) -> tuple[float, ...]:
-    """Normalize one exact 30-by-11 capture without changing stored integers."""
+    """Calibrate one exact 30-by-11 capture without changing stored integers."""
     try:
         validated = validate_motion_packets(packets)
     except MotionRecordingError as exc:
@@ -59,7 +64,10 @@ def extract_motion_window_features(
 
     values: list[float] = []
     for packet in validated:
-        values.extend(float(value) / ADC_MAX for value in packet.flex)
+        try:
+            values.extend(profile.normalize(packet.flex))
+        except CalibrationError as exc:
+            raise MotionFeatureError(str(exc)) from exc
         values.extend(float(value) / 1000 for value in packet.gyro_mdps)
         values.extend(float(value) / 1000 for value in packet.angle_mdeg)
     if len(values) != MOTION_FEATURE_COUNT:
@@ -69,12 +77,25 @@ def extract_motion_window_features(
 
 def extract_motion_recording_features(
     recording: MotionRecording,
+    profile: CalibrationProfile,
+    *,
+    expected_imu_profile_id: str,
 ) -> MotionRecordingFeatures:
-    values = extract_motion_window_features(recording.packets)
+    if recording.calibration_id != profile.calibration_id:
+        raise MotionFeatureError(
+            "Motion recording calibration_id does not match the active calibration"
+        )
+    if recording.imu_profile_id != expected_imu_profile_id:
+        raise MotionFeatureError(
+            "Motion recording IMU profile does not match the expected IMU profile"
+        )
+    values = extract_motion_window_features(recording.packets, profile)
     return MotionRecordingFeatures(
         recording_id=recording.recording_id,
         session_id=recording.session_id,
         label=recording.label,
+        calibration_id=recording.calibration_id,
+        imu_profile_id=recording.imu_profile_id,
         sample_count=len(recording.packets),
         values=values,
     )
@@ -83,6 +104,7 @@ def extract_motion_recording_features(
 __all__ = [
     "MOTION_FEATURE_CHANNELS",
     "MOTION_FEATURE_NAMES",
+    "MOTION_FEATURE_SCHEMA_NAME",
     "MOTION_FEATURE_SCHEMA_VERSION",
     "MotionFeatureError",
     "MotionRecordingFeatures",

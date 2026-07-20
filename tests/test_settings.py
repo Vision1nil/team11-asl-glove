@@ -15,6 +15,12 @@ ROOT_VALUES = {
     "DATA_ROOT": "/home/team11/asl-glove-runtime/recordings",
     "MODEL_ROOT": "/home/team11/asl-glove-runtime/models",
 }
+UNIFIED_VALUES = {
+    "UNIFIED_DATA_ROOT": "/srv/asl-glove-unified/recordings",
+    "UNIFIED_DATASET_ROOT": "/srv/asl-glove-unified/datasets",
+    "UNIFIED_MODEL_ROOT": "/srv/asl-glove-unified/models",
+    "IMU_PROFILE_ID": "lsm6ds0_0x6a_fs500_map_px_py_pz_mount_r1",
+}
 
 
 def test_serial_is_the_default_sensor_source() -> None:
@@ -178,6 +184,195 @@ def test_motion_roots_must_not_overlap_static_or_each_other(
                 "MOTION_MODEL_ROOT": motion_model_root,
             }
         )
+
+
+def test_old_mapping_keeps_unified_runtime_in_telemetry_only_mode() -> None:
+    settings = Settings.from_mapping(ROOT_VALUES)
+
+    assert settings.unified_data_root is None
+    assert settings.unified_dataset_root is None
+    assert settings.unified_model_root is None
+    assert settings.imu_profile_id is None
+
+
+@pytest.mark.parametrize("configured_mask", range(1, 15))
+def test_unified_settings_are_all_or_none(configured_mask: int) -> None:
+    names = tuple(UNIFIED_VALUES)
+    partial = {
+        name: UNIFIED_VALUES[name]
+        for index, name in enumerate(names)
+        if configured_mask & (1 << index)
+    }
+
+    with pytest.raises(SettingsError, match="configured together"):
+        Settings.from_mapping(ROOT_VALUES | partial)
+
+
+def test_complete_unified_settings_are_parsed_without_changing_legacy_roots() -> None:
+    settings = Settings.from_mapping(ROOT_VALUES | UNIFIED_VALUES)
+
+    assert settings.data_root == Path(ROOT_VALUES["DATA_ROOT"])
+    assert settings.model_root == Path(ROOT_VALUES["MODEL_ROOT"])
+    assert settings.unified_data_root == Path(UNIFIED_VALUES["UNIFIED_DATA_ROOT"])
+    assert settings.unified_dataset_root == Path(UNIFIED_VALUES["UNIFIED_DATASET_ROOT"])
+    assert settings.unified_model_root == Path(UNIFIED_VALUES["UNIFIED_MODEL_ROOT"])
+    assert settings.imu_profile_id == UNIFIED_VALUES["IMU_PROFILE_ID"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["UNIFIED_DATA_ROOT", "UNIFIED_DATASET_ROOT", "UNIFIED_MODEL_ROOT"],
+)
+def test_unified_roots_must_be_absolute(name: str) -> None:
+    with pytest.raises(SettingsError, match=rf"{name}.*absolute"):
+        Settings.from_mapping(ROOT_VALUES | UNIFIED_VALUES | {name: "relative/path"})
+
+
+@pytest.mark.parametrize(
+    "imu_profile_id",
+    [
+        "",
+        " ",
+        "lsm6ds0 profile",
+        "lsm6ds0:0x6a",
+        "lsm6ds0/0x6a",
+        "x" * 65,
+    ],
+)
+def test_imu_profile_id_must_be_a_bounded_path_safe_slug(imu_profile_id: str) -> None:
+    with pytest.raises(SettingsError):
+        Settings.from_mapping(ROOT_VALUES | UNIFIED_VALUES | {"IMU_PROFILE_ID": imu_profile_id})
+
+
+@pytest.mark.parametrize(
+    "imu_profile_id",
+    [None, 1, True, Path("lsm6ds0"), ["lsm6ds0"], object()],
+)
+def test_imu_profile_id_must_be_an_actual_string(imu_profile_id: object) -> None:
+    with pytest.raises(SettingsError):
+        Settings.from_mapping(ROOT_VALUES | UNIFIED_VALUES | {"IMU_PROFILE_ID": imu_profile_id})
+
+
+@pytest.mark.parametrize(
+    ("first_name", "second_name", "first_value", "second_value"),
+    [
+        (
+            "UNIFIED_DATA_ROOT",
+            "UNIFIED_DATASET_ROOT",
+            "/srv/unified/shared",
+            "/srv/unified/shared",
+        ),
+        (
+            "UNIFIED_DATA_ROOT",
+            "UNIFIED_DATASET_ROOT",
+            "/srv/unified/shared",
+            "/srv/unified/shared/child",
+        ),
+        (
+            "UNIFIED_DATA_ROOT",
+            "UNIFIED_DATASET_ROOT",
+            "/srv/unified/shared/child",
+            "/srv/unified/shared",
+        ),
+        (
+            "UNIFIED_DATA_ROOT",
+            "UNIFIED_MODEL_ROOT",
+            "/srv/unified/shared",
+            "/srv/unified/shared",
+        ),
+        (
+            "UNIFIED_DATA_ROOT",
+            "UNIFIED_MODEL_ROOT",
+            "/srv/unified/shared",
+            "/srv/unified/shared/child",
+        ),
+        (
+            "UNIFIED_DATA_ROOT",
+            "UNIFIED_MODEL_ROOT",
+            "/srv/unified/shared/child",
+            "/srv/unified/shared",
+        ),
+        (
+            "UNIFIED_DATASET_ROOT",
+            "UNIFIED_MODEL_ROOT",
+            "/srv/unified/shared",
+            "/srv/unified/shared",
+        ),
+        (
+            "UNIFIED_DATASET_ROOT",
+            "UNIFIED_MODEL_ROOT",
+            "/srv/unified/shared",
+            "/srv/unified/shared/child",
+        ),
+        (
+            "UNIFIED_DATASET_ROOT",
+            "UNIFIED_MODEL_ROOT",
+            "/srv/unified/shared/child",
+            "/srv/unified/shared",
+        ),
+    ],
+)
+def test_unified_roots_must_not_equal_or_nest_with_each_other(
+    first_name: str,
+    second_name: str,
+    first_value: str,
+    second_value: str,
+) -> None:
+    with pytest.raises(SettingsError, match="Unified storage roots must not overlap"):
+        Settings.from_mapping(
+            ROOT_VALUES | UNIFIED_VALUES | {first_name: first_value, second_name: second_value}
+        )
+
+
+@pytest.mark.parametrize(
+    "unified_name",
+    ["UNIFIED_DATA_ROOT", "UNIFIED_DATASET_ROOT", "UNIFIED_MODEL_ROOT"],
+)
+@pytest.mark.parametrize(
+    "legacy_name",
+    [
+        "DATA_ROOT",
+        "DATASET_ROOT",
+        "MODEL_ROOT",
+        "MOTION_DATA_ROOT",
+        "MOTION_MODEL_ROOT",
+    ],
+)
+def test_each_unified_root_must_not_nest_with_any_legacy_root(
+    unified_name: str,
+    legacy_name: str,
+) -> None:
+    legacy_values = ROOT_VALUES | {
+        "DATASET_ROOT": "/home/team11/asl-glove-runtime/datasets",
+        "MOTION_DATA_ROOT": "/home/team11/asl-glove-motion/recordings",
+        "MOTION_MODEL_ROOT": "/home/team11/asl-glove-motion/models",
+    }
+    overlapping_root = f"{legacy_values[legacy_name]}/unified"
+
+    with pytest.raises(SettingsError, match="Unified storage roots must not overlap"):
+        Settings.from_mapping(legacy_values | UNIFIED_VALUES | {unified_name: overlapping_root})
+
+
+def test_unified_root_symlink_resolving_into_legacy_storage_is_rejected(
+    tmp_path: Path,
+) -> None:
+    legacy_data_root = tmp_path / "legacy" / "recordings"
+    legacy_data_root.mkdir(parents=True)
+    linked_unified_root = tmp_path / "unified-recordings-link"
+    linked_unified_root.symlink_to(legacy_data_root, target_is_directory=True)
+
+    values = {
+        "DATA_ROOT": str(legacy_data_root),
+        "DATASET_ROOT": str(tmp_path / "legacy" / "datasets"),
+        "MODEL_ROOT": str(tmp_path / "legacy" / "models"),
+        "UNIFIED_DATA_ROOT": str(linked_unified_root),
+        "UNIFIED_DATASET_ROOT": str(tmp_path / "unified" / "datasets"),
+        "UNIFIED_MODEL_ROOT": str(tmp_path / "unified" / "models"),
+        "IMU_PROFILE_ID": "lsm6dso_mount_r1",
+    }
+
+    with pytest.raises(SettingsError, match="Unified storage roots must not overlap"):
+        Settings.from_mapping(values)
 
 
 def test_env_file_parser_handles_comments_quotes_and_blank_values(tmp_path: Path) -> None:

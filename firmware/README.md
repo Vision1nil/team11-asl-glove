@@ -7,10 +7,11 @@ five flex sensors -> ESP32 -> USB serial -> R4
 ```
 
 The checked default only samples raw flex-sensor ADC values and emits the
-version-1 newline JSON contract. An explicitly enabled MPU-6050 build adds
-bias-corrected wrist angular velocity and capture-relative angles in the
-version-2 contract. Calibration, recording, classification, confirmation,
-APIs, and the dashboard stay on the R4.
+version-1 newline JSON contract. Explicit compile-time MPU-6050, LSM6DS0, and
+LSM6DSO backends add bias-corrected wrist angular velocity,
+capture-relative angles, and display-only acceleration in the version-2
+contract. Calibration, recording, classification, confirmation, APIs, and
+the dashboard stay on the R4.
 
 ## Verified board and remaining pin checkpoint
 
@@ -52,21 +53,52 @@ arduino-cli lib list | grep -E "Adafruit MPU6050|Adafruit BusIO|Adafruit Unified
 ```
 
 On the R4, Arduino CLI 1.5.1 and Espressif core 3.3.10 are installed under the
-`team11` account. `firmware/flex_reader/sketch.yaml` pins that core, the exact
-Feather FQBN, and the complete dependency set resolved for Adafruit MPU6050
-2.2.9.
+`team11` account. `firmware/flex_reader/sketch.yaml` pins that core and exact
+Feather FQBN for every backend. Only the MPU rollback profile pins the complete
+dependency set resolved for Adafruit MPU6050 2.2.9; the register-level LSM6
+profiles have no external library.
 
 ## Build profiles and live USB ports
 
 `flex_v1` is the default profile and preserves the current five-flex-sensor
-schema-v1 firmware. `flex_imu_v2` pins the libraries used by the opt-in
-combined firmware. Selecting the profile alone never enables the IMU:
-the ignored local `config.h` must explicitly set `ENABLE_MPU6050` to `1` after
-the standalone hardware probe succeeds. The checked example keeps it `0`.
+schema-v1 firmware. The three v2 profiles keep MPU6050, LSM6DS0, and LSM6DSO
+build inputs separate. A profile name does not select `IMU_BACKEND`; these
+profiles pin only the toolchain and dependency set.
+You must change the ignored `config.h` before each named compile so its
+backend matches the profile and, for LSM6, the identity probe.
+
+- `flex_v1` -> `IMU_BACKEND_NONE`
+- `flex_imu_v2` -> `IMU_BACKEND_MPU6050`
+- `flex_lsm6ds0_v2` -> `IMU_BACKEND_LSM6DS0`
+- `flex_lsm6dso_v2` -> `IMU_BACKEND_LSM6DSO`
+
+The checked example selects `IMU_BACKEND_NONE`.
+
+```c
+#define IMU_BACKEND IMU_BACKEND_NONE
+#define IMU_SDA_PIN -1
+#define IMU_SCL_PIN -1
+#define IMU_I2C_ADDRESS 0x6A
+```
+
+Replace both `-1` IMU pin sentinels only after the exact wiring is verified.
+LSM6 production builds stop at compile time if either pin is negative or both
+pins are identical. Do not copy pin values from documentation into a build;
+use only separately verified wiring. The MPU rollback backend continues to use
+the board's default `SDA` and `SCL` definitions and ignores the LSM6 pin
+sentinels.
+
+For an LSM6 build, use only the address returned by the standalone probe and
+select exactly one of `IMU_BACKEND_LSM6DS0` or `IMU_BACKEND_LSM6DSO`. Existing
+ignored configurations with `ENABLE_MPU6050=1` still select the MPU rollback
+backend. Before running each command below, inspect `config.h` and verify its
+setting matches the mapping above; the command alone cannot select it.
 
 ```bash
 arduino-cli compile --profile flex_v1 firmware/flex_reader
 arduino-cli compile --profile flex_imu_v2 firmware/flex_reader
+arduino-cli compile --profile flex_lsm6ds0_v2 firmware/flex_reader
+arduino-cli compile --profile flex_lsm6dso_v2 firmware/flex_reader
 ```
 
 Native USB can re-enumerate during a flash, so verify both paths immediately
@@ -87,8 +119,8 @@ device is only for the short flashing operation.
 
 ## Opt-in wrist-motion capture
 
-With `ENABLE_MPU6050=1`, the R4 starts a capture by writing one exact ASCII
-command on the already-open USB serial connection:
+With an identity-matched v2 backend, the R4 starts a capture by writing one
+exact ASCII command on the already-open USB serial connection:
 
 ```text
 CAPTURE_START 41
@@ -103,19 +135,60 @@ the three relative angles, and only then publishes the requested token.
 
 Repeating the pending, active, or most recently completed token does not
 restart calibration. A different token begins a new 25-sample calibration.
+It immediately retires the prior active token, publishes capture ID zero,
+and holds all three angles at zero throughout that calibration. Only sample
+25 activates the new token; packets never retain the old token or stale angle
+while the replacement bias is being collected.
 Capture commands never reset `boot_id`, `sequence`, or the sample scheduler,
 and there is no timer-driven automatic angle reset.
+
+At successful startup, the firmware also performs one internal 25-sample
+stationary bias using capture ID zero. This lets values-only Motion show
+bias-corrected gyro and integrated ESP32 angle without sending a command.
+That internal calibration never makes a recording token valid. After a sensor
+failure and recovery, the firmware repeats the internal zero-token bias and
+still requires a fresh nonzero `CAPTURE_START` for Train/Predict.
 
 An enabled sample has this field order:
 
 ```json
-{"schema_version":2,"message_type":"sample","boot_id":305419896,"sequence":4382,"timestamp_ms":87640,"capture_id":41,"flex":[432,618,502,711,355],"gyro_mdps":[-850,125,3100],"angle_mdeg":[-25,10,84]}
+{"schema_version":2,"message_type":"sample","boot_id":305419896,"sequence":4382,"timestamp_ms":87640,"capture_id":41,"flex":[432,618,502,711,355],"gyro_mdps":[-850,125,3100],"angle_mdeg":[-25,10,84],"accel_mg":[12,-31,1004]}
 ```
 
 `gyro_mdps` is the three-axis bias-corrected angular velocity in
 millidegrees/second. `angle_mdeg` is the three-axis relative angle produced by
-trapezoidal integration. The production v2 stream contains no acceleration
-or inferred position values.
+trapezoidal integration. `accel_mg` is raw three-axis acceleration converted
+to integer milli-g for live display only; it is not a model feature and no
+linear position is inferred.
+
+If identity/configuration or a sensor-frame read fails, the firmware emits no
+schema-v2 sample. It clears capture/calibration readiness and the entire
+partial command buffer, then retries identity/configuration once per 1000 ms
+without blocking the scheduler. Idle sample deadlines do not postpone that
+retry. After recovery the internal zero-token bias restores live Motion, but
+the R4 must send a fresh nonzero `CAPTURE_START` for recording; an old token
+is never silently resumed. While unavailable, the firmware continuously
+consumes and discards serial input and resets the fixed parser. It drains once
+more across the readiness transition, so even a command prefix received
+during downtime without a newline cannot complete after recovery.
+
+## Standalone LSM6 identity probe
+
+`firmware/lsm6_probe` is a temporary identity-only diagnostic. It reads only
+WHO_AM_I register `0x0F` at `0x6A` and `0x6B`. Identity `0x68` reports exact
+variant `lsm6ds0`; identity `0x6C` reports exact variant `lsm6dso`. Unknown,
+missing, or multiple matches are errors and never select a production
+backend. Every line uses `diagnostic_version`; the probe never emits
+`schema_version` packets and must not be connected to the dashboard parser.
+
+```bash
+arduino-cli compile --profile lsm6_probe firmware/lsm6_probe
+```
+
+Only after wiring and voltage are reviewed, upload the probe using freshly
+verified upload/runtime ports. Record the exact address, register, identity,
+and variant. Then restore `flex_v1`; only a later controlled test may select
+and upload the matching LSM6 production backend.
 
 ## Standalone MPU-6050 probe
 
@@ -185,7 +258,10 @@ arduino-cli upload --fqbn "$FQBN" --port "$ESP32_UPLOAD_PORT" firmware/pin_probe
 - Unsigned 32-bit `sequence` and `timestamp_ms` values that wrap naturally.
 - The default `flex_v1` build has no IMU, Wi-Fi server, inference, demo
   packets, or non-JSON status text on the data stream.
-- The opt-in v2 build keeps the same five flex channels and adds only
-  `capture_id`, `gyro_mdps`, and `angle_mdeg`.
+- An opt-in v2 build keeps the same five flex channels and adds `capture_id`,
+  `gyro_mdps`, `angle_mdeg`, and display-only `accel_mg`.
+- Every v2 line is formatted into a 512-byte buffer and is emitted only when
+  `snprintf` confirms the complete line fits.
+- A missing, mismatched, or failed IMU produces no fabricated v2 sample.
 
 The parser and representative line live in `tests/test_protocol.py`; the static firmware guards live in `tests/test_firmware_contract.py`.

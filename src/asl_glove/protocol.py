@@ -13,10 +13,11 @@ MAX_WIRE_BYTES = 512
 UINT32_MAX = 4_294_967_295
 FLEX_CHANNELS = ("thumb", "index", "middle", "ring", "pinky")
 REQUIRED_FIELDS = ("schema_version", "boot_id", "sequence", "timestamp_ms", "flex")
-V1_FORBIDDEN_FIELDS = ("message_type", "capture_id", "gyro_mdps", "angle_mdeg")
+V1_FORBIDDEN_FIELDS = ("message_type", "capture_id", "gyro_mdps", "angle_mdeg", "accel_mg")
 V2_REQUIRED_FIELDS = ("message_type", "capture_id", "gyro_mdps", "angle_mdeg")
 GYRO_MDPS_LIMIT = 500_000
 ANGLE_MDEG_LIMIT = 2_000_000
+ACCEL_MG_LIMIT = 16_000
 
 
 class SensorPacketError(ValueError):
@@ -33,6 +34,7 @@ class SensorPacket:
     capture_id: int | None = None
     gyro_mdps: tuple[int, int, int] | None = None
     angle_mdeg: tuple[int, int, int] | None = None
+    accel_mg: tuple[int, int, int] | None = None
 
 
 def _decode_line(line: str | bytes) -> str:
@@ -118,15 +120,15 @@ def _parse_v2(payload: dict[str, object]) -> SensorPacket:
     for field in V2_REQUIRED_FIELDS:
         if field not in payload:
             raise SensorPacketError(f"Missing required field: {field}")
-    for field in payload:
-        if "accel" in field.lower():
-            raise SensorPacketError(f"schema_version 2 does not allow accel field: {field}")
     if payload["message_type"] != "sample":
         raise SensorPacketError("message_type must be exactly 'sample'")
 
     capture_id = _uint32_integer(payload, "capture_id")
     gyro_mdps = _signed_vector(payload, "gyro_mdps", limit=GYRO_MDPS_LIMIT)
     angle_mdeg = _signed_vector(payload, "angle_mdeg", limit=ANGLE_MDEG_LIMIT)
+    accel_mg = (
+        _signed_vector(payload, "accel_mg", limit=ACCEL_MG_LIMIT) if "accel_mg" in payload else None
+    )
     boot_id, sequence, timestamp_ms, flex = _common_packet_fields(payload)
     return SensorPacket(
         schema_version=MOTION_SCHEMA_VERSION,
@@ -137,6 +139,7 @@ def _parse_v2(payload: dict[str, object]) -> SensorPacket:
         capture_id=capture_id,
         gyro_mdps=gyro_mdps,
         angle_mdeg=angle_mdeg,
+        accel_mg=accel_mg,
     )
 
 

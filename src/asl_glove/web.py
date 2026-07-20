@@ -15,9 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 
 from asl_glove.captions import CaptionController, CaptionControllerError
-from asl_glove.capture import CaptureController
 from asl_glove.hub import DashboardSensorSource, SensorHub, run_sensor_source
-from asl_glove.motion_workflows import MotionWorkflowCoordinator, MotionWorkflowError
 from asl_glove.packet_feed import PacketFeed
 from asl_glove.workflows import WorkflowCoordinator, WorkflowError
 
@@ -28,14 +26,7 @@ class TrainingCaptureRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     session_id: str
-    label: Literal["A", "B", "C"]
-
-
-class MotionTrainingCaptureRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    session_id: str
-    label: Literal["MILK", "NEUTRAL", "OTHER"]
+    label: Literal["A", "B", "C", "MILK", "NEUTRAL", "OTHER"]
 
 
 class CaptionListeningRequest(BaseModel):
@@ -95,54 +86,38 @@ def create_app(
     packet_feed: PacketFeed | None = None,
     static_root: str | Path = DEFAULT_STATIC_ROOT,
     workflow: WorkflowCoordinator | None = None,
-    motion_workflow: MotionWorkflowCoordinator | None = None,
     caption_controller: CaptionController | None = None,
-    data_root: str | Path | None = None,
-    model_root: str | Path | None = None,
-    dataset_root: str | Path | None = None,
 ) -> FastAPI:
-    motion_hub = getattr(motion_workflow, "hub", None) if motion_workflow is not None else None
+    workflow_hub = getattr(workflow, "hub", None) if workflow is not None else None
     if hub is not None and caption_controller is not None and caption_controller.hub is not hub:
         raise ValueError("caption_controller and create_app must use the same SensorHub")
-    if hub is not None and motion_hub is not None and motion_hub is not hub:
-        raise ValueError("motion_workflow and create_app must use the same SensorHub")
+    if hub is not None and workflow_hub is not None and workflow_hub is not hub:
+        raise ValueError("workflow and create_app must use the same SensorHub")
     if (
         hub is None
         and caption_controller is not None
-        and motion_hub is not None
-        and motion_hub is not caption_controller.hub
+        and workflow_hub is not None
+        and workflow_hub is not caption_controller.hub
     ):
-        raise ValueError("caption_controller and motion_workflow must use the same SensorHub")
+        raise ValueError("caption_controller and workflow must use the same SensorHub")
     if hub is not None:
         sensor_hub = hub
     elif caption_controller is not None:
         sensor_hub = cast(SensorHub, caption_controller.hub)
-    elif motion_hub is not None:
-        sensor_hub = cast(SensorHub, motion_hub)
+    elif workflow_hub is not None:
+        sensor_hub = cast(SensorHub, workflow_hub)
     else:
         sensor_hub = SensorHub()
     sensor_packets = packet_feed if packet_feed is not None else PacketFeed()
     assets = Path(static_root)
-    if (data_root is None) != (model_root is None):
-        raise ValueError("data_root and model_root must be configured together")
     workflow_coordinator = workflow
-    if workflow_coordinator is None and data_root is not None and model_root is not None:
-        workflow_coordinator = WorkflowCoordinator(
-            hub=sensor_hub,
-            capture=CaptureController(sensor_packets, sensor_hub),
-            data_root=data_root,
-            model_root=model_root,
-            dataset_root=dataset_root,
-        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         task: asyncio.Task[None] | None = None
-        if workflow_coordinator is not None:
-            await workflow_coordinator.initialize()
-        if motion_workflow is not None:
-            await motion_workflow.initialize()
         try:
+            if workflow_coordinator is not None:
+                await workflow_coordinator.initialize()
             if caption_controller is not None:
                 await caption_controller.startup()
             if source is not None:
@@ -158,23 +133,18 @@ def create_app(
                         await workflow_coordinator.shutdown()
                 finally:
                     try:
-                        if motion_workflow is not None:
-                            await motion_workflow.shutdown()
+                        if task is not None:
+                            task.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await task
                     finally:
-                        try:
-                            if task is not None:
-                                task.cancel()
-                                with suppress(asyncio.CancelledError):
-                                    await task
-                        finally:
-                            await sensor_packets.close()
+                        await sensor_packets.close()
 
     app = FastAPI(title="Team 11 ASL Glove", lifespan=lifespan)
     app.state.hub = sensor_hub
     app.state.source = source
     app.state.packet_feed = sensor_packets
     app.state.workflow = workflow_coordinator
-    app.state.motion_workflow = motion_workflow
     app.state.caption_controller = caption_controller
     app.mount("/static", StaticFiles(directory=assets), name="static")
 
@@ -222,33 +192,12 @@ def create_app(
                 status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail={
                     "code": "workflow_not_configured",
-                    "message": "Configure DATA_ROOT and MODEL_ROOT to enable training",
+                    "message": (
+                        "Configure the real unified glove workflow on this R4 to enable training"
+                    ),
                 },
             )
         return workflow_coordinator
-
-    def configured_motion_workflow() -> MotionWorkflowCoordinator:
-        if motion_workflow is None:
-            raise HTTPException(
-                status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={
-                    "code": "motion_not_configured",
-                    "message": ("Configure real serial wrist-motion roots to enable this workflow"),
-                },
-            )
-        return motion_workflow
-
-    def motion_workflow_http_error(exc: MotionWorkflowError) -> HTTPException:
-        if exc.code in {"motion_workflow_busy", "motion_session_mismatch"}:
-            status_code = http_status.HTTP_409_CONFLICT
-        elif exc.code in {"invalid_motion_label"}:
-            status_code = http_status.HTTP_422_UNPROCESSABLE_CONTENT
-        else:
-            status_code = http_status.HTTP_503_SERVICE_UNAVAILABLE
-        detail: dict[str, object] = {"code": exc.code, "message": str(exc)}
-        if exc.active_operation_id is not None:
-            detail["active_operation_id"] = exc.active_operation_id
-        return HTTPException(status_code=status_code, detail=detail)
 
     def workflow_http_error(exc: WorkflowError) -> HTTPException:
         if exc.code in {"workflow_busy", "session_mismatch"}:
@@ -392,49 +341,6 @@ def create_app(
             operation_id = await configured_workflow().start_prediction()
         except WorkflowError as exc:
             raise workflow_http_error(exc) from exc
-        return {"operation_id": operation_id}
-
-    @app.post("/api/motion/sessions", status_code=http_status.HTTP_201_CREATED)
-    async def create_motion_session() -> dict[str, str]:
-        try:
-            session_id = await configured_motion_workflow().start_session()
-        except MotionWorkflowError as exc:
-            raise motion_workflow_http_error(exc) from exc
-        return {"session_id": session_id}
-
-    @app.post(
-        "/api/motion/captures/training",
-        status_code=http_status.HTTP_202_ACCEPTED,
-    )
-    async def capture_motion_training(
-        request: MotionTrainingCaptureRequest,
-    ) -> dict[str, str]:
-        try:
-            operation_id = await configured_motion_workflow().start_training_capture(
-                request.session_id,
-                request.label,
-            )
-        except MotionWorkflowError as exc:
-            raise motion_workflow_http_error(exc) from exc
-        return {"operation_id": operation_id}
-
-    @app.post("/api/motion/model/train", status_code=http_status.HTTP_202_ACCEPTED)
-    async def train_motion_model() -> dict[str, str]:
-        try:
-            operation_id = await configured_motion_workflow().start_model_training()
-        except MotionWorkflowError as exc:
-            raise motion_workflow_http_error(exc) from exc
-        return {"operation_id": operation_id}
-
-    @app.post(
-        "/api/motion/captures/prediction",
-        status_code=http_status.HTTP_202_ACCEPTED,
-    )
-    async def capture_motion_prediction() -> dict[str, str]:
-        try:
-            operation_id = await configured_motion_workflow().start_prediction()
-        except MotionWorkflowError as exc:
-            raise motion_workflow_http_error(exc) from exc
         return {"operation_id": operation_id}
 
     @app.websocket("/ws")

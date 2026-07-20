@@ -14,6 +14,7 @@ from sklearn.metrics import (
     precision_recall_fscore_support,
 )
 
+from asl_glove.calibration import CalibrationProfile
 from asl_glove.motion import MOTION_FEATURE_COUNT, MOTION_LABELS
 from asl_glove.motion_dataset import (
     MotionDatasetCatalog,
@@ -62,15 +63,11 @@ class MotionClassMetrics:
 
 @dataclass(frozen=True, slots=True)
 class MotionEvaluationMetrics:
-    labels: tuple[str, str, str]
+    labels: tuple[str, ...]
     accuracy: float
     macro_f1: float
-    per_class: tuple[MotionClassMetrics, MotionClassMetrics, MotionClassMetrics]
-    confusion_matrix: tuple[
-        tuple[int, int, int],
-        tuple[int, int, int],
-        tuple[int, int, int],
-    ]
+    per_class: tuple[MotionClassMetrics, ...]
+    confusion_matrix: tuple[tuple[int, ...], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +77,8 @@ class MotionTrainingResult:
     metrics: MotionEvaluationMetrics
     all_recording_ids: tuple[str, ...]
     dataset_fingerprint: str
+    calibration_id: str
+    imu_profile_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +86,7 @@ class MotionPredictionResult:
     label: str
     best_label: str
     confidence: float
-    probabilities: tuple[tuple[str, float], tuple[str, float], tuple[str, float]]
+    probabilities: tuple[tuple[str, float], ...]
 
     @property
     def probability_map(self) -> dict[str, float]:
@@ -106,6 +105,18 @@ def split_motion_dataset(catalog: MotionDatasetCatalog) -> MotionDatasetSplit:
         catalog.require_clean()
     except MotionDatasetError as exc:
         raise MotionModelError("dataset_issues", str(exc)) from exc
+
+    if any(
+        item.recording.calibration_id != catalog.calibration_id
+        or item.features.calibration_id != catalog.calibration_id
+        or item.recording.imu_profile_id != catalog.imu_profile_id
+        or item.features.imu_profile_id != catalog.imu_profile_id
+        for item in catalog.recordings
+    ):
+        raise MotionModelError(
+            "dataset_issues",
+            "Motion dataset recordings and features must match the catalog profiles",
+        )
 
     labels = {item.recording.label for item in catalog.recordings}
     if not labels.issubset(MOTION_LABELS):
@@ -222,6 +233,8 @@ def train_motion_model(catalog: MotionDatasetCatalog) -> MotionTrainingResult:
         metrics=metrics,
         all_recording_ids=tuple(item.recording.recording_id for item in all_recordings),
         dataset_fingerprint=catalog.fingerprint,
+        calibration_id=catalog.calibration_id,
+        imu_profile_id=catalog.imu_profile_id,
     )
 
 
@@ -281,11 +294,12 @@ def _probabilities(
 def predict_motion_window(
     estimator: object,
     packets: tuple[SensorPacket, ...],
+    profile: CalibrationProfile,
 ) -> MotionPredictionResult:
     """Classify one exact reset-bound 30-sample wrist-motion window."""
     model = validate_motion_estimator(estimator)
     try:
-        features = extract_motion_window_features(packets)
+        features = extract_motion_window_features(packets, profile)
     except MotionFeatureError as exc:
         raise MotionModelError("invalid_window", str(exc)) from exc
     values = np.asarray([features], dtype=np.float64)
@@ -302,7 +316,7 @@ def predict_motion_window(
         label=label,
         best_label=best_label,
         confidence=confidence,
-        probabilities=pairs,  # type: ignore[arg-type]
+        probabilities=pairs,
     )
 
 

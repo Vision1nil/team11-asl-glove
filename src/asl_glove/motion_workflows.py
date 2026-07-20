@@ -1,4 +1,4 @@
-"""Isolated button-driven wrist-motion capture, training, and prediction."""
+"""Retired standalone wrist-motion workflow compatibility surface."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ def _metrics_payload(manifest: MotionModelManifest) -> dict[str, object]:
 
 
 class MotionWorkflowCoordinator:
-    """Own one explicit wrist-motion operation at a time."""
+    """Reject construction of the retired standalone motion workflow."""
 
     def __init__(
         self,
@@ -86,6 +86,10 @@ class MotionWorkflowCoordinator:
         data_root: str | Path,
         model_root: str | Path,
     ) -> None:
+        raise MotionWorkflowError(
+            "motion_workflow_retired",
+            "The standalone motion workflow is retired; use the unified primary workflow",
+        )
         self.hub = hub
         self._capture = capture
         self._data_root = Path(data_root)

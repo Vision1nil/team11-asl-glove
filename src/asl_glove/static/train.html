@@ -41,7 +41,7 @@
       <section class="operator-deck" aria-labelledby="capture-title">
         <div class="runline">
           <p class="section-index">01 / CAPTURE RUN</p>
-          <p>One label. One steady hold. Thirty readings saved as one recording.</p>
+          <p>One label. One reset-bound three-second recording.</p>
         </div>
 
         <section class="management-workspace" aria-labelledby="workspace-title">
@@ -166,7 +166,7 @@
           <header class="capture-heading">
             <div>
               <p class="section-index">02 / RECORD</p>
-              <h2 id="capture-title">Choose the hand shape</h2>
+              <h2 id="capture-title">Choose the gesture or motion</h2>
             </div>
             <div class="phase-readout" aria-live="polite" aria-atomic="true">
               <span id="capture-phase">Ready</span>
@@ -181,12 +181,19 @@
                 <option value="A">A</option>
                 <option value="B">B</option>
                 <option value="C">C</option>
+                <option value="MILK">MILK</option>
+                <option value="NEUTRAL">NEUTRAL</option>
+                <option value="OTHER">OTHER</option>
               </select>
             </div>
             <button class="button-primary record-button" type="button" id="record-gesture-button" disabled>
               Record gesture
             </button>
           </div>
+
+          <p class="supporting-copy">
+            Keep your wrist neutral while the ESP32 resets gyro bias. Then perform the selected gesture or motion for 3 seconds.
+          </p>
 
           <div class="capture-meter">
             <div class="meter-labels">
@@ -209,6 +216,9 @@
             <div><span>A</span><strong id="count-a">0</strong><small>of 5 minimum</small></div>
             <div><span>B</span><strong id="count-b">0</strong><small>of 5 minimum</small></div>
             <div><span>C</span><strong id="count-c">0</strong><small>of 5 minimum</small></div>
+            <div><span>MILK</span><strong id="count-milk">0</strong><small>of 5 minimum</small></div>
+            <div><span>NEUTRAL</span><strong id="count-neutral">0</strong><small>of 5 minimum</small></div>
+            <div><span>OTHER</span><strong id="count-other">0</strong><small>of 5 minimum</small></div>
           </div>
         </section>
 
@@ -243,7 +253,7 @@
           <dl class="stacked-metrics">
             <div><dt>Session</dt><dd id="session-readiness">Required</dd></div>
             <div><dt>Sensor</dt><dd id="sensor-readiness">Waiting</dd></div>
-            <div><dt>Dataset</dt><dd id="dataset-readiness">0 / 15</dd></div>
+            <div><dt>Dataset</dt><dd id="dataset-readiness">0 / 30</dd></div>
           </dl>
         </section>
 

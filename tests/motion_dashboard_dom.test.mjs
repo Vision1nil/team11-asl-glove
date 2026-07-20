@@ -11,16 +11,7 @@ const SCRIPT = fs.readFileSync(
 class FakeElement {
   constructor() {
     this.dataset = {};
-    this.disabled = false;
-    this.hidden = false;
-    this.listeners = new Map();
-    this.max = 0;
     this.textContent = "";
-    this.value = "";
-  }
-
-  addEventListener(type, listener) {
-    this.listeners.set(type, listener);
   }
 }
 
@@ -29,51 +20,28 @@ function createEnvironment() {
     "motion-connection-marker",
     "motion-connection-status",
     "motion-source-mode",
-    "motion-availability",
-    "motion-session-button",
-    "motion-session-id",
-    "motion-label",
-    "motion-record-button",
-    "motion-train-button",
-    "motion-predict-button",
-    "motion-phase",
-    "motion-countdown",
-    "motion-progress",
-    "motion-sample-count",
-    "motion-result",
-    "motion-confidence",
-    "motion-model-status",
-    "motion-count-milk",
-    "motion-count-neutral",
-    "motion-count-other",
-    "motion-error",
     "motion-link-status",
+    "motion-gyro-x",
+    "motion-gyro-y",
+    "motion-gyro-z",
+    "motion-angle-x",
+    "motion-angle-y",
+    "motion-angle-z",
+    "motion-accel-x",
+    "motion-accel-y",
+    "motion-accel-z",
   ];
   const elements = Object.fromEntries(
     selectors.map((id) => [id, new FakeElement()]),
   );
-  elements["motion-label"].value = "MILK";
-
   let renderState = null;
+  let renderStatus = null;
+  let now = 0;
   const objectValue = (value) =>
     value && typeof value === "object" && !Array.isArray(value) ? value : {};
   const dashboard = {
     connect() {},
-    countdownLabel() {
-      return "—";
-    },
     objectValue,
-    percent(value) {
-      return value === null || value === undefined
-        ? "—"
-        : `${(Number(value) * 100).toFixed(1)}%`;
-    },
-    phaseLabel(value) {
-      return value || "Ready";
-    },
-    async requestJson() {
-      return {};
-    },
     sourceSummary(state) {
       const source = objectValue(state.source);
       const live = Boolean(source.connected && !source.stale);
@@ -84,24 +52,15 @@ function createEnvironment() {
         mode: "SERIAL / REAL",
       };
     },
-    subscribe(callback) {
-      renderState = callback;
+    subscribe(onState, onStatus) {
+      renderState = onState;
+      renderStatus = onStatus;
     },
     text(element, value, fallback = "—") {
       element.textContent =
         value === null || value === undefined || value === ""
           ? fallback
           : String(value);
-    },
-    workflowSummary(state) {
-      const workflow = objectValue(state.workflow);
-      return {
-        ...workflow,
-        active: workflow.status === "running",
-        phase: workflow.phase || "idle",
-        sampleCount: Number(workflow.sample_count) || 0,
-        totalSamples: Number(workflow.required_count) || 30,
-      };
     },
   };
   const document = {
@@ -111,18 +70,15 @@ function createEnvironment() {
       return element;
     },
   };
-  const window = { GloveDashboard: dashboard };
   vm.runInContext(
     SCRIPT,
     vm.createContext({
-      console,
+      Date: { now: () => now },
       document,
-      Error,
       Math,
       Number,
-      Promise,
       String,
-      window,
+      window: { GloveDashboard: dashboard },
     }),
     { filename: "motion.js" },
   );
@@ -133,67 +89,113 @@ function createEnvironment() {
       assert.ok(renderState);
       renderState(state);
     },
+    setNow(value) {
+      now = value;
+    },
+    status(link, message = "") {
+      assert.ok(renderStatus);
+      renderStatus({ link, message });
+    },
   };
 }
 
-function state({ schemaVersion, sessionId }) {
+function state({
+  connected = true,
+  stale = false,
+  simulated = false,
+  schemaVersion = 2,
+  bootId = "boot-1",
+  sequence = 1,
+  gyro = [1250, -2500, 0],
+  angle = [-1500, 0, 3750],
+  accel = [980, -1000, 25],
+} = {}) {
   return {
-    source: {
-      connected: true,
-      stale: false,
-      simulated: false,
-      name: "serial",
-    },
+    source: { connected, stale, simulated, name: "serial" },
     packet: {
       schema_version: schemaVersion,
-    },
-    motion: {
-      available: true,
-      session_id: sessionId,
-      dataset: {
-        counts: { MILK: 5, NEUTRAL: 5, OTHER: 5 },
-        ready_for_training: true,
-      },
-      model: {
-        status: "ready",
-        message: "Wrist-motion model ready",
-      },
-      prediction: {
-        label: null,
-        confidence: null,
-      },
-      workflow: {
-        status: "idle",
-        phase: null,
-        sample_count: 0,
-        required_count: 30,
-      },
+      boot_id: bootId,
+      sequence,
+      gyro_mdps: gyro,
+      angle_mdeg: angle,
+      accel_mg: accel,
     },
   };
 }
 
-test("live schema-v1 packets cannot enable wrist-motion controls", () => {
+test("renders signed schema-v2 motion vectors in the X/Y/Z table", () => {
   const environment = createEnvironment();
 
-  environment.render(state({ schemaVersion: 1, sessionId: "old-session" }));
+  environment.render(state());
 
-  assert.equal(environment.elements["motion-session-button"].disabled, true);
-  assert.equal(environment.elements["motion-record-button"].disabled, true);
-  assert.equal(environment.elements["motion-predict-button"].disabled, true);
-  assert.match(
-    environment.elements["motion-availability"].textContent,
-    /schema-v2/i,
-  );
+  assert.equal(environment.elements["motion-gyro-x"].textContent, "+1.25");
+  assert.equal(environment.elements["motion-gyro-y"].textContent, "-2.50");
+  assert.equal(environment.elements["motion-gyro-z"].textContent, "+0.00");
+  assert.equal(environment.elements["motion-angle-x"].textContent, "-1.50");
+  assert.equal(environment.elements["motion-angle-y"].textContent, "+0.00");
+  assert.equal(environment.elements["motion-angle-z"].textContent, "+3.75");
+  assert.equal(environment.elements["motion-accel-x"].textContent, "+0.980");
+  assert.equal(environment.elements["motion-accel-y"].textContent, "-1.000");
+  assert.equal(environment.elements["motion-accel-z"].textContent, "+0.025");
 });
 
-test("authoritative null session clears the browser after an R4 restart", () => {
+test("ignores duplicate and sub-100ms packet updates", () => {
   const environment = createEnvironment();
 
-  environment.render(state({ schemaVersion: 2, sessionId: "session-before-restart" }));
-  assert.equal(environment.elements["motion-record-button"].disabled, false);
+  environment.render(state({ gyro: [1000, 0, 0] }));
+  environment.setNow(50);
+  environment.render(state({ sequence: 2, gyro: [2000, 0, 0] }));
+  assert.equal(environment.elements["motion-gyro-x"].textContent, "+1.00");
 
-  environment.render(state({ schemaVersion: 2, sessionId: null }));
+  environment.setNow(100);
+  environment.render(state({ sequence: 3, gyro: [3000, 0, 0] }));
+  assert.equal(environment.elements["motion-gyro-x"].textContent, "+3.00");
 
-  assert.equal(environment.elements["motion-session-id"].textContent, "No session");
-  assert.equal(environment.elements["motion-record-button"].disabled, true);
+  environment.setNow(200);
+  environment.render(state({ sequence: 3, gyro: [4000, 0, 0] }));
+  assert.equal(environment.elements["motion-gyro-x"].textContent, "+3.00");
+});
+
+test("clears all values whenever the packet is not real, fresh, schema-v2 vector data", () => {
+  const environment = createEnvironment();
+  environment.render(state());
+
+  for (const invalidState of [
+    state({ connected: false }),
+    state({ stale: true }),
+    state({ simulated: true }),
+    state({ schemaVersion: 1 }),
+    state({ gyro: [1, 2] }),
+    state({ angle: [1, 2, Number.NaN] }),
+    state({ accel: [1, 2, Infinity] }),
+  ]) {
+    environment.render(invalidState);
+    for (const id of [
+      "motion-gyro-x", "motion-gyro-y", "motion-gyro-z",
+      "motion-angle-x", "motion-angle-y", "motion-angle-z",
+      "motion-accel-x", "motion-accel-y", "motion-accel-z",
+    ]) {
+      assert.equal(environment.elements[id].textContent, "—");
+    }
+    environment.render(state());
+  }
+});
+
+test("non-connected link status clears values and resets packet suppression", () => {
+  const environment = createEnvironment();
+  environment.render(state({ gyro: [1000, 0, 0] }));
+
+  environment.setNow(50);
+  environment.status("reconnecting", "Dashboard link lost");
+
+  for (const id of [
+    "motion-gyro-x", "motion-gyro-y", "motion-gyro-z",
+    "motion-angle-x", "motion-angle-y", "motion-angle-z",
+    "motion-accel-x", "motion-accel-y", "motion-accel-z",
+  ]) {
+    assert.equal(environment.elements[id].textContent, "—");
+  }
+
+  environment.render(state({ gyro: [2000, 0, 0] }));
+  assert.equal(environment.elements["motion-gyro-x"].textContent, "+2.00");
 });

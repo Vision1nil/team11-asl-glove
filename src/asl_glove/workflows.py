@@ -1,4 +1,4 @@
-"""Lean A/B/C capture, training, and prediction workflow coordinator."""
+"""Unified flex-and-motion capture, training, and prediction coordinator."""
 
 from __future__ import annotations
 
@@ -10,13 +10,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+from asl_glove.calibration import CalibrationProfile
 from asl_glove.capture import (
     CaptureController,
     CaptureProgress,
     CaptureWindow,
-    validate_training_label,
 )
-from asl_glove.dataset import DatasetCatalog, scan_dataset, scan_recording_ids
 from asl_glove.dataset_registry import (
     DatasetMetadata,
     DatasetRegistryError,
@@ -30,9 +29,7 @@ from asl_glove.dataset_registry import (
     load_active_dataset,
     load_dataset,
 )
-from asl_glove.features import LEAN_FULL_RANGE_ADC_PROFILE
 from asl_glove.hub import SensorHub
-from asl_glove.lean import ALLOWED_LABELS
 from asl_glove.model_artifacts import (
     ModelActivationGate,
     ModelArtifactError,
@@ -40,20 +37,29 @@ from asl_glove.model_artifacts import (
     ModelStatus,
     activate_model,
     delete_model_artifact,
-    inspect_current_model,
     list_models,
-    load_current_model,
     load_current_registry_model,
     publish_model,
     set_model_display_name,
     validate_model_display_name,
 )
-from asl_glove.modeling import (
-    MIN_RECORDINGS_PER_CLASS,
-    predict_window,
-    train_model,
+from asl_glove.motion import MOTION_LABELS, MOTION_REQUIRED_SAMPLES
+from asl_glove.motion_dataset import (
+    MotionDatasetCatalog,
+    scan_motion_dataset,
+    scan_motion_recording_ids,
 )
-from asl_glove.recordings import Recording, save_recording
+from asl_glove.motion_modeling import (
+    MIN_RECORDINGS_PER_CLASS,
+    predict_motion_window,
+    train_motion_model,
+)
+from asl_glove.motion_recordings import MotionRecording, save_motion_recording
+
+_BOOTSTRAP_DATASET_NAME = "Unified flex + gyro"
+_UNIFIED_STORAGE_UNSAFE_MESSAGE = (
+    "Isolated unified storage is ambiguous, non-empty, or invalid; refusing automatic bootstrap"
+)
 
 
 class WindowCapture(Protocol):
@@ -113,14 +119,18 @@ class WorkflowCoordinator:
         hub: SensorHub,
         capture: WindowCapture | CaptureController,
         data_root: str | Path,
+        dataset_root: str | Path,
         model_root: str | Path,
-        dataset_root: str | Path | None = None,
+        profile: CalibrationProfile,
+        imu_profile_id: str,
     ) -> None:
         self.hub = hub
         self._capture = capture
         self._data_root = Path(data_root)
+        self._dataset_root = Path(dataset_root)
         self._model_root = Path(model_root)
-        self._dataset_root = Path(dataset_root) if dataset_root is not None else None
+        self._profile = profile
+        self._imu_profile_id = imu_profile_id
         self._active_dataset: LoadedDataset | None = None
         self._guard = asyncio.Lock()
         self._active_task: asyncio.Task[None] | None = None
@@ -128,31 +138,41 @@ class WorkflowCoordinator:
         self._closed = False
         self._session_id: str | None = None
         self._session_dataset_id: str | None = None
-        self._catalog = scan_dataset(self._data_root)
-        self._model_status = inspect_current_model(
-            self._model_root,
-            self._catalog,
-            LEAN_FULL_RANGE_ADC_PROFILE,
+        self._catalog = scan_motion_recording_ids(
+            self._data_root,
+            (),
+            self._profile,
+            imu_profile_id=self._imu_profile_id,
+        )
+        self._model_status = ModelStatus(
+            status="missing",
+            code="model_missing",
+            message="No trained model is active",
+            model_id=None,
+            stale=False,
+            metrics=None,
         )
         self._model_catalog = ModelCatalog(models=())
 
     async def initialize(self) -> None:
-        if self._dataset_root is not None:
-            await self._initialize_dataset_registry()
+        await self._initialize_dataset_registry()
         await self._refresh_catalog()
         await self.hub.patch_sections(
             calibration={
                 "status": "ready",
-                "calibration_id": LEAN_FULL_RANGE_ADC_PROFILE.calibration_id,
-                "message": "Lean full-range ADC scaling is active",
+                "calibration_id": self._profile.calibration_id,
+                "imu_profile_id": self._imu_profile_id,
+                "scaling": "full_range_adc_0_4095",
+                "message": "Full-range 0-4095 ADC scaling is active",
             },
             workflow={
+                "available": True,
                 "status": "idle",
                 "operation": None,
                 "operation_id": None,
                 "phase": None,
                 "sample_count": 0,
-                "required_count": 30,
+                "required_count": MOTION_REQUIRED_SAMPLES,
                 "remaining_ms": 0,
                 "message": "Ready",
                 "error_code": None,
@@ -162,7 +182,7 @@ class WorkflowCoordinator:
     def dataset_payload(self) -> dict[str, object]:
         counts = self._catalog.counts
         ready = not self._catalog.issues and all(
-            counts[label] >= MIN_RECORDINGS_PER_CLASS for label in ALLOWED_LABELS
+            counts[label] >= MIN_RECORDINGS_PER_CLASS for label in MOTION_LABELS
         )
         payload: dict[str, object] = {
             "counts": counts,
@@ -186,12 +206,16 @@ class WorkflowCoordinator:
         return payload
 
     def datasets_payload(self) -> dict[str, object]:
-        if self._dataset_root is None or self._active_dataset is None:
+        if self._active_dataset is None:
             raise WorkflowError(
                 "dataset_registry_unavailable",
                 "Named datasets are not configured",
             )
-        catalog = list_datasets(self._dataset_root)
+        catalog = list_datasets(
+            self._dataset_root,
+            self._profile,
+            imu_profile_id=self._imu_profile_id,
+        )
         try:
             catalog.require_clean()
         except DatasetRegistryError as exc:
@@ -213,7 +237,7 @@ class WorkflowCoordinator:
                     "display_name": item.metadata.display_name,
                     "created_at": item.metadata.created_at.isoformat(),
                     "revision_id": item.revision.revision_id,
-                    "counts": dict(zip(ALLOWED_LABELS, item.revision.counts, strict=True)),
+                    "counts": dict(zip(MOTION_LABELS, item.revision.counts, strict=True)),
                     "total": len(item.revision.recording_ids),
                     "active": item.metadata.dataset_id == active_id,
                 }
@@ -228,28 +252,27 @@ class WorkflowCoordinator:
             self._ensure_open()
             if self._active_task is not None:
                 raise self._busy_error()
-            if self._dataset_root is None:
-                raise WorkflowError(
-                    "dataset_registry_unavailable",
-                    "Named datasets are not configured",
-                )
             try:
                 metadata = await asyncio.to_thread(
                     create_dataset,
                     self._dataset_root,
                     display_name,
+                    self._profile,
+                    imu_profile_id=self._imu_profile_id,
                 )
                 active = await asyncio.to_thread(
                     activate_dataset,
                     self._dataset_root,
                     metadata.dataset_id,
+                    self._profile,
+                    imu_profile_id=self._imu_profile_id,
                 )
             except DatasetRegistryError as exc:
                 raise WorkflowError(exc.code, str(exc)) from exc
             self._active_dataset = active
             self._session_id = None
             self._session_dataset_id = None
-            await self._refresh_catalog_locked()
+            await self._refresh_catalog_locked(clear_collection=True)
             return self._dataset_summary(active)
 
     async def activate_named_dataset(self, dataset_id: object) -> dict[str, object]:
@@ -259,23 +282,20 @@ class WorkflowCoordinator:
             self._ensure_open()
             if self._active_task is not None:
                 raise self._busy_error()
-            if self._dataset_root is None:
-                raise WorkflowError(
-                    "dataset_registry_unavailable",
-                    "Named datasets are not configured",
-                )
             try:
                 active = await asyncio.to_thread(
                     activate_dataset,
                     self._dataset_root,
                     dataset_id,
+                    self._profile,
+                    imu_profile_id=self._imu_profile_id,
                 )
             except DatasetRegistryError as exc:
                 raise WorkflowError(exc.code, str(exc)) from exc
             self._active_dataset = active
             self._session_id = None
             self._session_dataset_id = None
-            await self._refresh_catalog_locked()
+            await self._refresh_catalog_locked(clear_collection=True)
             return self._dataset_summary(active)
 
     def _dataset_summary(self, dataset: LoadedDataset) -> dict[str, object]:
@@ -283,7 +303,7 @@ class WorkflowCoordinator:
             "dataset_id": dataset.metadata.dataset_id,
             "display_name": dataset.metadata.display_name,
             "revision_id": dataset.revision.revision_id,
-            "counts": dict(zip(ALLOWED_LABELS, dataset.revision.counts, strict=True)),
+            "counts": dict(zip(MOTION_LABELS, dataset.revision.counts, strict=True)),
             "active": (
                 self._active_dataset is not None
                 and self._active_dataset.metadata.dataset_id == dataset.metadata.dataset_id
@@ -302,16 +322,12 @@ class WorkflowCoordinator:
         }
 
     def models_payload(self) -> dict[str, object]:
-        if self._dataset_root is None:
-            raise WorkflowError(
-                "dataset_registry_unavailable",
-                "Saved model management requires named datasets",
-            )
         catalog = list_models(
             self._model_root,
             self._dataset_root,
             self._data_root,
-            LEAN_FULL_RANGE_ADC_PROFILE,
+            self._profile,
+            imu_profile_id=self._imu_profile_id,
         )
         self._model_catalog = catalog
         return {
@@ -332,7 +348,7 @@ class WorkflowCoordinator:
                     "dataset_id": item.dataset_id,
                     "dataset_revision_id": item.dataset_revision_id,
                     "counts": (
-                        dict(zip(ALLOWED_LABELS, item.dataset_counts, strict=True))
+                        dict(zip(MOTION_LABELS, item.dataset_counts, strict=True))
                         if item.dataset_counts is not None
                         else None
                     ),
@@ -362,11 +378,6 @@ class WorkflowCoordinator:
             self._ensure_open()
             if self._active_task is not None:
                 raise self._busy_error()
-            if self._dataset_root is None:
-                raise WorkflowError(
-                    "dataset_registry_unavailable",
-                    "Saved model management requires named datasets",
-                )
             try:
                 entry = await asyncio.to_thread(
                     activate_model,
@@ -374,7 +385,8 @@ class WorkflowCoordinator:
                     model_id,
                     self._dataset_root,
                     self._data_root,
-                    LEAN_FULL_RANGE_ADC_PROFILE,
+                    self._profile,
+                    imu_profile_id=self._imu_profile_id,
                 )
             except ModelArtifactError as exc:
                 code = "saved_model_not_found" if exc.code == "model_missing" else exc.code
@@ -436,7 +448,8 @@ class WorkflowCoordinator:
                     delete_model_artifact,
                     self._model_root,
                     model_id,
-                    LEAN_FULL_RANGE_ADC_PROFILE,
+                    self._profile,
+                    imu_profile_id=self._imu_profile_id,
                 )
             except ModelArtifactError as exc:
                 code = "saved_model_not_found" if exc.code == "model_missing" else exc.code
@@ -458,7 +471,7 @@ class WorkflowCoordinator:
             self._ensure_open()
             if self._active_task is not None:
                 raise self._busy_error()
-            if self._dataset_root is None or self._active_dataset is None:
+            if self._active_dataset is None:
                 raise WorkflowError(
                     "dataset_registry_unavailable",
                     "Named datasets are not configured",
@@ -468,6 +481,8 @@ class WorkflowCoordinator:
                     load_dataset,
                     self._dataset_root,
                     dataset_id,
+                    self._profile,
+                    imu_profile_id=self._imu_profile_id,
                 )
             except DatasetRegistryError as exc:
                 raise WorkflowError(exc.code, str(exc)) from exc
@@ -480,13 +495,16 @@ class WorkflowCoordinator:
                 dataset_recording_ids,
                 self._dataset_root,
                 dataset_id,
+                self._profile,
+                imu_profile_id=self._imu_profile_id,
             )
             model_catalog = await asyncio.to_thread(
                 list_models,
                 self._model_root,
                 self._dataset_root,
                 self._data_root,
-                LEAN_FULL_RANGE_ADC_PROFILE,
+                self._profile,
+                imu_profile_id=self._imu_profile_id,
             )
             dependent_models = tuple(
                 item.model_id for item in model_catalog.models if item.dataset_id == dataset_id
@@ -497,19 +515,24 @@ class WorkflowCoordinator:
                 metadata = await asyncio.to_thread(
                     create_dataset,
                     self._dataset_root,
-                    "New dataset",
+                    _BOOTSTRAP_DATASET_NAME,
+                    self._profile,
+                    imu_profile_id=self._imu_profile_id,
                 )
                 replacement = await asyncio.to_thread(
                     activate_dataset,
                     self._dataset_root,
                     metadata.dataset_id,
+                    self._profile,
+                    imu_profile_id=self._imu_profile_id,
                 )
             for model_id in dependent_models:
                 await asyncio.to_thread(
                     delete_model_artifact,
                     self._model_root,
                     model_id,
-                    LEAN_FULL_RANGE_ADC_PROFILE,
+                    self._profile,
+                    imu_profile_id=self._imu_profile_id,
                 )
             try:
                 await asyncio.to_thread(
@@ -517,6 +540,8 @@ class WorkflowCoordinator:
                     self._dataset_root,
                     self._data_root,
                     dataset_id,
+                    self._profile,
+                    imu_profile_id=self._imu_profile_id,
                 )
             except DatasetRegistryError as exc:
                 raise WorkflowError(exc.code, str(exc)) from exc
@@ -524,7 +549,7 @@ class WorkflowCoordinator:
                 self._active_dataset = replacement
             self._session_id = None
             self._session_dataset_id = None
-            await self._refresh_catalog_locked()
+            await self._refresh_catalog_locked(clear_collection=True)
             return {
                 "deleted_dataset_id": dataset_id,
                 "replacement_dataset_id": (
@@ -546,21 +571,22 @@ class WorkflowCoordinator:
                 else None
             )
             session_id = self._session_id
-        await self.hub.patch_sections(
-            collection={
-                "active": False,
-                "label": None,
-                "session_id": session_id,
-                "sample_count": 0,
-            }
-        )
-        return session_id
+            await self.hub.patch_sections(
+                collection={
+                    "active": False,
+                    "label": None,
+                    "session_id": session_id,
+                    "sample_count": 0,
+                }
+            )
+            return session_id
 
     async def start_training_capture(self, session_id: object, label: object) -> str:
-        try:
-            valid_label = validate_training_label(label)
-        except ValueError as exc:
-            raise WorkflowError("invalid_label", str(exc)) from exc
+        if not isinstance(label, str) or label not in MOTION_LABELS:
+            raise WorkflowError(
+                "invalid_label",
+                f"Label must be one of {', '.join(MOTION_LABELS)}",
+            )
         if (
             not isinstance(session_id, str)
             or session_id != self._session_id
@@ -575,8 +601,9 @@ class WorkflowCoordinator:
             lambda operation_id: self._run_training_capture(
                 operation_id,
                 session_id,
-                valid_label,
+                label,
             ),
+            required_session_id=session_id,
         )
 
     async def start_model_training(self, display_name: object | None = None) -> str:
@@ -593,17 +620,27 @@ class WorkflowCoordinator:
                 "Fix invalid recordings before training the model",
             )
         counts = self._catalog.counts
-        if any(counts[label] < MIN_RECORDINGS_PER_CLASS for label in ALLOWED_LABELS):
+        if any(counts[label] < MIN_RECORDINGS_PER_CLASS for label in MOTION_LABELS):
             raise WorkflowError(
                 "insufficient_recordings",
-                f"Record at least {MIN_RECORDINGS_PER_CLASS} examples of A, B, and C",
+                f"Record at least {MIN_RECORDINGS_PER_CLASS} examples of "
+                + ", ".join(MOTION_LABELS),
+            )
+        if self._active_dataset is None:
+            raise WorkflowError(
+                "dataset_registry_unavailable",
+                "Named datasets are not configured",
             )
         catalog = self._catalog
+        dataset_id = self._active_dataset.metadata.dataset_id
+        dataset_revision_id = self._active_dataset.revision.revision_id
         return await self._start(
             "model_training",
             lambda operation_id: self._run_model_training(
                 operation_id,
                 catalog,
+                dataset_id,
+                dataset_revision_id,
                 normalized_name,
             ),
         )
@@ -612,21 +649,33 @@ class WorkflowCoordinator:
         await self._ensure_not_busy()
         if self._model_status.status != "ready":
             raise WorkflowError(self._model_status.code, self._model_status.message)
-        catalog = self._catalog
         return await self._start(
             "prediction",
-            lambda operation_id: self._run_prediction(operation_id, catalog),
+            self._run_prediction,
         )
 
     async def _start(
         self,
         operation: str,
         runner: Callable[[str], Awaitable[None]],
+        *,
+        required_session_id: str | None = None,
     ) -> str:
         async with self._guard:
             self._ensure_open()
             if self._active_task is not None:
                 raise self._busy_error()
+            if required_session_id is not None and (
+                required_session_id != self._session_id
+                or (
+                    self._active_dataset is not None
+                    and self._session_dataset_id != self._active_dataset.metadata.dataset_id
+                )
+            ):
+                raise WorkflowError(
+                    "session_mismatch",
+                    "Create or select the current session first",
+                )
             operation_id = f"op-{_token()}"
             self._active_operation_id = operation_id
             await self.hub.patch_sections(
@@ -636,7 +685,7 @@ class WorkflowCoordinator:
                     "operation_id": operation_id,
                     "phase": "starting",
                     "sample_count": 0,
-                    "required_count": 30,
+                    "required_count": MOTION_REQUIRED_SAMPLES,
                     "remaining_ms": 0,
                     "message": "Starting",
                     "error_code": None,
@@ -717,40 +766,48 @@ class WorkflowCoordinator:
                     "sample_count": update.sample_count,
                     "required_count": update.required_count,
                     "remaining_ms": update.remaining_ms,
-                    "message": "Hold the selected hand shape",
+                    "message": "Perform the selected gesture",
                 },
             )
 
         captured = await self._capture.capture_window(progress)
-        recording = Recording(
+        recording = MotionRecording(
             recording_id=f"rec-{started_at.astimezone(UTC):%Y%m%dT%H%M%S}-{_token()[:8]}",
             session_id=session_id,
             label=label,
-            calibration_id=LEAN_FULL_RANGE_ADC_PROFILE.calibration_id,
+            calibration_id=self._profile.calibration_id,
+            imu_profile_id=self._imu_profile_id,
             started_at=started_at,
             packets=captured.packets,
         )
         await self.hub.patch_sections(workflow={"phase": "saving", "message": "Saving recording"})
-        await asyncio.to_thread(save_recording, recording, self._data_root)
-        if self._dataset_root is not None and self._active_dataset is not None:
-            revision = await asyncio.to_thread(
-                append_recording,
-                self._dataset_root,
-                self._data_root,
-                self._active_dataset.metadata.dataset_id,
-                recording.recording_id,
-                LEAN_FULL_RANGE_ADC_PROFILE,
+        await asyncio.to_thread(save_motion_recording, recording, self._data_root)
+        if self._active_dataset is None:
+            raise WorkflowError(
+                "dataset_registry_unavailable",
+                "Named datasets are not configured",
             )
-            self._active_dataset = LoadedDataset(
-                metadata=self._active_dataset.metadata,
-                revision=revision,
-            )
+        revision = await asyncio.to_thread(
+            append_recording,
+            self._dataset_root,
+            self._data_root,
+            self._active_dataset.metadata.dataset_id,
+            recording.recording_id,
+            self._profile,
+            imu_profile_id=self._imu_profile_id,
+        )
+        self._active_dataset = LoadedDataset(
+            metadata=self._active_dataset.metadata,
+            revision=revision,
+        )
         await self._refresh_catalog()
 
     async def _run_model_training(
         self,
         operation_id: str,
-        catalog: DatasetCatalog,
+        catalog: MotionDatasetCatalog,
+        dataset_id: str,
+        dataset_revision_id: str,
         display_name: str | None,
     ) -> None:
         await self.hub.patch_sections(
@@ -764,10 +821,12 @@ class WorkflowCoordinator:
         activation_gate = ModelActivationGate()
 
         def train_and_publish() -> object:
-            result = train_model(catalog)
+            result = train_motion_model(catalog)
             return publish_model(
                 result,
                 self._model_root,
+                dataset_id=dataset_id,
+                dataset_revision_id=dataset_revision_id,
                 activation_gate=activation_gate,
                 display_name=display_name,
             )
@@ -784,18 +843,11 @@ class WorkflowCoordinator:
                     raise
             if cancellation_won:
                 raise
-        self._model_status = await asyncio.to_thread(
-            inspect_current_model,
-            self._model_root,
-            self._catalog,
-            LEAN_FULL_RANGE_ADC_PROFILE,
-        )
-        await self.hub.patch_sections(model=self.model_payload())
+        await self._refresh_catalog()
 
     async def _run_prediction(
         self,
         operation_id: str,
-        catalog: DatasetCatalog,
     ) -> None:
         async def progress(update: CaptureProgress) -> None:
             await self.hub.patch_sections(
@@ -805,7 +857,7 @@ class WorkflowCoordinator:
                     "sample_count": update.sample_count,
                     "required_count": update.required_count,
                     "remaining_ms": update.remaining_ms,
-                    "message": "Hold one hand shape",
+                    "message": "Perform one gesture",
                 }
             )
 
@@ -813,26 +865,19 @@ class WorkflowCoordinator:
         await self.hub.patch_sections(
             workflow={"phase": "classifying", "message": "Classifying gesture"}
         )
-        if self._dataset_root is None:
-            loaded = await asyncio.to_thread(
-                load_current_model,
-                self._model_root,
-                catalog,
-                LEAN_FULL_RANGE_ADC_PROFILE,
-            )
-        else:
-            loaded = await asyncio.to_thread(
-                load_current_registry_model,
-                self._model_root,
-                self._dataset_root,
-                self._data_root,
-                LEAN_FULL_RANGE_ADC_PROFILE,
-            )
+        loaded = await asyncio.to_thread(
+            load_current_registry_model,
+            self._model_root,
+            self._dataset_root,
+            self._data_root,
+            self._profile,
+            imu_profile_id=self._imu_profile_id,
+        )
         prediction = await asyncio.to_thread(
-            predict_window,
+            predict_motion_window,
             loaded.model,
             captured.packets,
-            LEAN_FULL_RANGE_ADC_PROFILE,
+            self._profile,
         )
         await self.hub.patch_sections(
             prediction={
@@ -840,8 +885,8 @@ class WorkflowCoordinator:
                 "score": prediction.confidence,
                 "confirmed": prediction.label,
                 "probabilities": prediction.probability_map,
-                "stable_count": 30,
-                "required_count": 30,
+                "stable_count": MOTION_REQUIRED_SAMPLES,
+                "required_count": MOTION_REQUIRED_SAMPLES,
             }
         )
 
@@ -849,85 +894,131 @@ class WorkflowCoordinator:
         async with self._guard:
             await self._refresh_catalog_locked()
 
-    async def _refresh_catalog_locked(self) -> None:
+    async def _refresh_catalog_locked(self, *, clear_collection: bool = False) -> None:
         if self._active_dataset is None:
-            self._catalog = await asyncio.to_thread(scan_dataset, self._data_root)
+            recording_ids: tuple[str, ...] = ()
         else:
-            self._catalog = await asyncio.to_thread(
-                scan_recording_ids,
-                self._data_root,
-                self._active_dataset.revision.recording_ids,
-                LEAN_FULL_RANGE_ADC_PROFILE,
-            )
-        if self._dataset_root is None:
-            self._model_status = await asyncio.to_thread(
-                inspect_current_model,
-                self._model_root,
-                self._catalog,
-                LEAN_FULL_RANGE_ADC_PROFILE,
-            )
-        else:
-            self._model_catalog = await asyncio.to_thread(
-                list_models,
-                self._model_root,
-                self._dataset_root,
-                self._data_root,
-                LEAN_FULL_RANGE_ADC_PROFILE,
-            )
-            active = next(
-                (item for item in self._model_catalog.models if item.active),
-                None,
-            )
-            if active is None:
-                self._model_status = ModelStatus(
-                    status="missing",
-                    code="model_missing",
-                    message="No trained model is active",
-                    model_id=None,
-                    stale=False,
-                    metrics=None,
-                )
-            else:
-                self._model_status = ModelStatus(
-                    status=active.status,
-                    code=active.code,
-                    message=active.message,
-                    model_id=active.model_id,
-                    stale=active.status == "stale",
-                    metrics=active.metrics,
-                )
-        await self.hub.patch_sections(
-            dataset=self.dataset_payload(),
-            model=self.model_payload(),
+            recording_ids = self._active_dataset.revision.recording_ids
+        self._catalog = await asyncio.to_thread(
+            scan_motion_recording_ids,
+            self._data_root,
+            recording_ids,
+            self._profile,
+            imu_profile_id=self._imu_profile_id,
         )
+        self._model_catalog = await asyncio.to_thread(
+            list_models,
+            self._model_root,
+            self._dataset_root,
+            self._data_root,
+            self._profile,
+            imu_profile_id=self._imu_profile_id,
+        )
+        active = next(
+            (item for item in self._model_catalog.models if item.active),
+            None,
+        )
+        if active is None:
+            self._model_status = ModelStatus(
+                status="missing",
+                code="model_missing",
+                message="No trained model is active",
+                model_id=None,
+                stale=False,
+                metrics=None,
+            )
+        else:
+            self._model_status = ModelStatus(
+                status=active.status,
+                code=active.code,
+                message=active.message,
+                model_id=active.model_id,
+                stale=active.status == "stale",
+                metrics=active.metrics,
+            )
+        if clear_collection:
+            await self.hub.patch_sections(
+                dataset=self.dataset_payload(),
+                model=self.model_payload(),
+                collection={
+                    "active": False,
+                    "label": None,
+                    "session_id": None,
+                    "sample_count": 0,
+                },
+            )
+        else:
+            await self.hub.patch_sections(
+                dataset=self.dataset_payload(),
+                model=self.model_payload(),
+            )
 
     async def _initialize_dataset_registry(self) -> None:
-        assert self._dataset_root is not None
         try:
             self._active_dataset = await asyncio.to_thread(
                 load_active_dataset,
                 self._dataset_root,
+                self._profile,
+                imu_profile_id=self._imu_profile_id,
             )
             return
         except DatasetRegistryError as exc:
             if exc.code not in {"active_dataset_missing", "invalid_dataset_root"}:
                 raise WorkflowError(exc.code, str(exc)) from exc
-        legacy = await asyncio.to_thread(scan_dataset, self._data_root)
-        if legacy.recordings or legacy.issues:
+        registry = await asyncio.to_thread(
+            list_datasets,
+            self._dataset_root,
+            self._profile,
+            imu_profile_id=self._imu_profile_id,
+        )
+        unmanaged = await asyncio.to_thread(
+            scan_motion_dataset,
+            self._data_root,
+            self._profile,
+            imu_profile_id=self._imu_profile_id,
+        )
+        recoverable = (
+            not registry.issues
+            and len(registry.datasets) == 1
+            and registry.datasets[0].metadata.display_name == _BOOTSTRAP_DATASET_NAME
+            and registry.datasets[0].metadata.calibration_id == self._profile.calibration_id
+            and registry.datasets[0].metadata.imu_profile_id == self._imu_profile_id
+            and not registry.datasets[0].revision.recording_ids
+            and not any(registry.datasets[0].revision.counts)
+            and not unmanaged.recordings
+            and not unmanaged.issues
+        )
+        if recoverable:
+            try:
+                self._active_dataset = await asyncio.to_thread(
+                    activate_dataset,
+                    self._dataset_root,
+                    registry.datasets[0].metadata.dataset_id,
+                    self._profile,
+                    imu_profile_id=self._imu_profile_id,
+                )
+            except DatasetRegistryError as exc:
+                raise WorkflowError(exc.code, str(exc)) from exc
+            return
+        if registry.datasets or registry.issues or unmanaged.recordings or unmanaged.issues:
             raise WorkflowError(
-                "dataset_migration_required",
-                "Existing recordings require the explicit dataset migration",
+                "unified_storage_unsafe",
+                _UNIFIED_STORAGE_UNSAFE_MESSAGE,
             )
         try:
             metadata: DatasetMetadata = await asyncio.to_thread(
                 create_dataset,
                 self._dataset_root,
-                "First dataset",
+                _BOOTSTRAP_DATASET_NAME,
+                self._profile,
+                imu_profile_id=self._imu_profile_id,
             )
             self._active_dataset = await asyncio.to_thread(
                 activate_dataset,
                 self._dataset_root,
                 metadata.dataset_id,
+                self._profile,
+                imu_profile_id=self._imu_profile_id,
             )
         except DatasetRegistryError as exc:
             raise WorkflowError(exc.code, str(exc)) from exc

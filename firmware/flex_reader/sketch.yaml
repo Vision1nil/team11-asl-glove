@@ -1,10 +1,12 @@
 profiles:
   flex_v1:
+    notes: Profile does not select IMU_BACKEND; config.h must set IMU_BACKEND_NONE.
     fqbn: esp32:esp32:adafruit_feather_esp32s3:USBMode=default,CDCOnBoot=cdc,UploadMode=cdc,PSRAM=enabled
     platforms:
       - platform: esp32:esp32 (3.3.10)
         platform_index_url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
   flex_imu_v2:
+    notes: Profile does not select IMU_BACKEND; config.h must set IMU_BACKEND_MPU6050.
     fqbn: esp32:esp32:adafruit_feather_esp32s3:USBMode=default,CDCOnBoot=cdc,UploadMode=cdc,PSRAM=enabled
     platforms:
       - platform: esp32:esp32 (3.3.10)
@@ -15,5 +17,17 @@ profiles:
       - dependency: Adafruit Unified Sensor (1.1.15)
       - dependency: Adafruit GFX Library (1.12.6)
       - dependency: Adafruit SSD1306 (2.5.17)
+  flex_lsm6ds0_v2:
+    notes: Profile does not select IMU_BACKEND; config.h must set IMU_BACKEND_LSM6DS0.
+    fqbn: esp32:esp32:adafruit_feather_esp32s3:USBMode=default,CDCOnBoot=cdc,UploadMode=cdc,PSRAM=enabled
+    platforms:
+      - platform: esp32:esp32 (3.3.10)
+        platform_index_url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+  flex_lsm6dso_v2:
+    notes: Profile does not select IMU_BACKEND; config.h must set IMU_BACKEND_LSM6DSO.
+    fqbn: esp32:esp32:adafruit_feather_esp32s3:USBMode=default,CDCOnBoot=cdc,UploadMode=cdc,PSRAM=enabled
+    platforms:
+      - platform: esp32:esp32 (3.3.10)
+        platform_index_url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
 
 default_profile: flex_v1

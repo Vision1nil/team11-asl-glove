@@ -25,29 +25,58 @@ import sklearn
 from sklearn.ensemble import RandomForestClassifier
 
 from asl_glove.calibration import CalibrationProfile
-from asl_glove.dataset import DatasetCatalog, scan_recording_ids
 from asl_glove.dataset_registry import (
+    DATASET_ID_PATTERN,
+    REVISION_ID_PATTERN,
     DatasetRegistryError,
-    resolve_dataset_revision,
+    LoadedDataset,
+    load_dataset_revision,
 )
-from asl_glove.features import FEATURE_NAMES, FEATURE_SCHEMA_VERSION
 from asl_glove.filesystem import atomic_publish_directory
-from asl_glove.lean import ALLOWED_LABELS
-from asl_glove.modeling import (
+from asl_glove.motion import MOTION_LABELS
+from asl_glove.motion_dataset import (
+    MotionDatasetCatalog as DatasetCatalog,
+)
+from asl_glove.motion_dataset import (
+    scan_motion_recording_ids,
+)
+from asl_glove.motion_features import (
+    MOTION_FEATURE_NAMES as FEATURE_NAMES,
+)
+from asl_glove.motion_features import (
+    MOTION_FEATURE_SCHEMA_NAME as FEATURE_SCHEMA_NAME,
+)
+from asl_glove.motion_features import (
+    MOTION_FEATURE_SCHEMA_VERSION as FEATURE_SCHEMA_VERSION,
+)
+from asl_glove.motion_modeling import (
     HOLDOUT_PER_CLASS,
     MIN_RECORDINGS_PER_CLASS,
     PREDICTION_CONFIDENCE_THRESHOLD,
-    ClassMetrics,
-    EvaluationMetrics,
-    ModelError,
-    TrainingResult,
-    split_dataset,
-    validate_estimator,
+)
+from asl_glove.motion_modeling import (
+    MotionClassMetrics as ClassMetrics,
+)
+from asl_glove.motion_modeling import (
+    MotionEvaluationMetrics as EvaluationMetrics,
+)
+from asl_glove.motion_modeling import (
+    MotionModelError as ModelError,
+)
+from asl_glove.motion_modeling import (
+    MotionTrainingResult as TrainingResult,
+)
+from asl_glove.motion_modeling import (
+    split_motion_dataset as split_dataset,
+)
+from asl_glove.motion_modeling import (
+    validate_motion_estimator as validate_estimator,
 )
 from asl_glove.recordings import RECORDING_ID_PATTERN
 
-MODEL_ARTIFACT_SCHEMA_VERSION = 1
-MODEL_DISPLAY_SCHEMA_VERSION = 1
+MODEL_ARTIFACT_SCHEMA_VERSION = 2
+MODEL_METRICS_SCHEMA_VERSION = 2
+MODEL_DISPLAY_SCHEMA_VERSION = 2
 MODEL_DISPLAY_NAME_MAX_LENGTH = 80
 MODEL_TYPE = "sklearn.ensemble.RandomForestClassifier"
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
@@ -105,9 +134,12 @@ class ModelManifest:
     model_id: str
     created_at: str
     calibration_id: str
+    imu_profile_id: str
+    dataset_id: str
+    dataset_revision_id: str
     dataset_fingerprint: str
     dataset_recording_ids: tuple[str, ...]
-    dataset_counts: tuple[int, int, int]
+    dataset_counts: tuple[int, ...]
     train_ids: tuple[str, ...]
     holdout_ids: tuple[str, ...]
     metrics: EvaluationMetrics
@@ -116,7 +148,7 @@ class ModelManifest:
 
     @property
     def count_map(self) -> dict[str, int]:
-        return dict(zip(ALLOWED_LABELS, self.dataset_counts, strict=True))
+        return dict(zip(MOTION_LABELS, self.dataset_counts, strict=True))
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,7 +179,7 @@ class ModelCatalogEntry:
     activation_allowed: bool
     dataset_id: str | None
     dataset_revision_id: str | None
-    dataset_counts: tuple[int, int, int] | None
+    dataset_counts: tuple[int, ...] | None
     recording_ids: tuple[str, ...] | None
     metrics: EvaluationMetrics | None
 
@@ -189,6 +221,23 @@ def _validate_model_id(model_id: object) -> str:
             "model_id must use 1-64 letters, numbers, underscores, or hyphens",
         )
     return model_id
+
+
+def _validate_dataset_identity(
+    dataset_id: object,
+    dataset_revision_id: object,
+) -> tuple[str, str]:
+    if (
+        not isinstance(dataset_id, str)
+        or DATASET_ID_PATTERN.fullmatch(dataset_id) is None
+        or not isinstance(dataset_revision_id, str)
+        or REVISION_ID_PATTERN.fullmatch(dataset_revision_id) is None
+    ):
+        raise ModelArtifactError(
+            "model_incompatible",
+            "Dataset and revision IDs do not match the unified registry contract",
+        )
+    return dataset_id, dataset_revision_id
 
 
 def validate_model_display_name(display_name: object) -> str:
@@ -333,18 +382,33 @@ def _parse_metrics(value: object) -> EvaluationMetrics:
         raise ModelArtifactError("model_incompatible", "metrics must be an object")
     _exact_keys(
         value,
-        {"accuracy", "confusion_matrix", "labels", "macro_f1", "per_class"},
+        {
+            "accuracy",
+            "confusion_matrix",
+            "labels",
+            "macro_f1",
+            "metrics_schema_version",
+            "per_class",
+        },
         "metrics",
     )
+    if (
+        type(value["metrics_schema_version"]) is not int
+        or value["metrics_schema_version"] != MODEL_METRICS_SCHEMA_VERSION
+    ):
+        raise ModelArtifactError("model_incompatible", "Unsupported metrics schema")
     metric_labels = tuple(value["labels"]) if isinstance(value["labels"], list) else ()
-    if metric_labels != ALLOWED_LABELS:
-        raise ModelArtifactError("model_incompatible", "Metric labels must be exactly A, B, C")
+    if metric_labels != MOTION_LABELS:
+        raise ModelArtifactError(
+            "model_incompatible",
+            f"Metric labels must be exactly {', '.join(MOTION_LABELS)}",
+        )
 
     raw_per_class = value["per_class"]
-    if not isinstance(raw_per_class, list) or len(raw_per_class) != len(ALLOWED_LABELS):
+    if not isinstance(raw_per_class, list) or len(raw_per_class) != len(MOTION_LABELS):
         raise ModelArtifactError("model_incompatible", "Metrics require one entry per class")
     per_class: list[ClassMetrics] = []
-    for expected_label, raw in zip(ALLOWED_LABELS, raw_per_class, strict=True):
+    for expected_label, raw in zip(MOTION_LABELS, raw_per_class, strict=True):
         if not isinstance(raw, dict):
             raise ModelArtifactError("model_incompatible", "Class metrics must be objects")
         _exact_keys(raw, {"f1", "label", "precision", "recall", "support"}, "class metrics")
@@ -366,10 +430,13 @@ def _parse_metrics(value: object) -> EvaluationMetrics:
     raw_matrix = value["confusion_matrix"]
     if (
         not isinstance(raw_matrix, list)
-        or len(raw_matrix) != len(ALLOWED_LABELS)
-        or any(not isinstance(row, list) or len(row) != len(ALLOWED_LABELS) for row in raw_matrix)
+        or len(raw_matrix) != len(MOTION_LABELS)
+        or any(not isinstance(row, list) or len(row) != len(MOTION_LABELS) for row in raw_matrix)
     ):
-        raise ModelArtifactError("model_incompatible", "Confusion matrix must be 3 by 3")
+        raise ModelArtifactError(
+            "model_incompatible",
+            f"Confusion matrix must be {len(MOTION_LABELS)} by {len(MOTION_LABELS)}",
+        )
     if any(
         isinstance(item, bool) or not isinstance(item, int) or item < 0
         for row in raw_matrix
@@ -379,7 +446,7 @@ def _parse_metrics(value: object) -> EvaluationMetrics:
     matrix = tuple(tuple(int(item) for item in row) for row in raw_matrix)
 
     return EvaluationMetrics(
-        labels=ALLOWED_LABELS,
+        labels=MOTION_LABELS,
         accuracy=_fraction(value["accuracy"], "accuracy"),
         macro_f1=_fraction(value["macro_f1"], "macro_f1"),
         per_class=tuple(per_class),  # type: ignore[arg-type]
@@ -389,6 +456,7 @@ def _parse_metrics(value: object) -> EvaluationMetrics:
 
 def _metrics_payload(metrics: EvaluationMetrics) -> dict[str, object]:
     return {
+        "metrics_schema_version": MODEL_METRICS_SCHEMA_VERSION,
         "accuracy": metrics.accuracy,
         "macro_f1": metrics.macro_f1,
         "labels": list(metrics.labels),
@@ -412,12 +480,16 @@ def _manifest_payload(manifest: ModelManifest) -> dict[str, object]:
         "model_id": manifest.model_id,
         "created_at": manifest.created_at,
         "model_type": MODEL_TYPE,
-        "labels": list(ALLOWED_LABELS),
+        "labels": list(MOTION_LABELS),
+        "feature_schema_name": FEATURE_SCHEMA_NAME,
         "feature_schema_version": FEATURE_SCHEMA_VERSION,
         "feature_names": list(FEATURE_NAMES),
         "calibration_id": manifest.calibration_id,
+        "imu_profile_id": manifest.imu_profile_id,
         "prediction_confidence_threshold": PREDICTION_CONFIDENCE_THRESHOLD,
         "dataset": {
+            "dataset_id": manifest.dataset_id,
+            "revision_id": manifest.dataset_revision_id,
             "fingerprint": manifest.dataset_fingerprint,
             "recording_ids": list(manifest.dataset_recording_ids),
             "counts": manifest.count_map,
@@ -523,6 +595,7 @@ def _parse_manifest(
     value: bytes,
     expected_model_id: str,
     expected_calibration_id: str,
+    expected_imu_profile_id: str,
 ) -> ModelManifest:
     payload = _json_object(value, "manifest.json")
     expected_fields = {
@@ -531,7 +604,9 @@ def _parse_manifest(
         "created_at",
         "dataset",
         "feature_names",
+        "feature_schema_name",
         "feature_schema_version",
+        "imu_profile_id",
         "labels",
         "metrics",
         "model_id",
@@ -551,8 +626,13 @@ def _parse_manifest(
         raise ModelArtifactError("model_incompatible", "Manifest model_id does not match pointer")
     if payload["model_type"] != MODEL_TYPE:
         raise ModelArtifactError("model_incompatible", "Unsupported model type")
-    if _text_list(payload["labels"], "labels") != ALLOWED_LABELS:
-        raise ModelArtifactError("model_incompatible", "Model labels must be exactly A, B, C")
+    if _text_list(payload["labels"], "labels") != MOTION_LABELS:
+        raise ModelArtifactError(
+            "model_incompatible",
+            f"Model labels must be exactly {', '.join(MOTION_LABELS)}",
+        )
+    if payload["feature_schema_name"] != FEATURE_SCHEMA_NAME:
+        raise ModelArtifactError("model_incompatible", "Feature schema does not match runtime")
     if (
         type(payload["feature_schema_version"]) is not int
         or payload["feature_schema_version"] != FEATURE_SCHEMA_VERSION
@@ -562,6 +642,8 @@ def _parse_manifest(
         raise ModelArtifactError("model_incompatible", "Feature order does not match runtime")
     if payload["calibration_id"] != expected_calibration_id:
         raise ModelArtifactError("model_incompatible", "Calibration does not match runtime")
+    if payload["imu_profile_id"] != expected_imu_profile_id:
+        raise ModelArtifactError("model_incompatible", "IMU profile does not match runtime")
     if payload["prediction_confidence_threshold"] != PREDICTION_CONFIDENCE_THRESHOLD:
         raise ModelArtifactError(
             "model_incompatible", "Prediction threshold does not match runtime"
@@ -582,7 +664,15 @@ def _parse_manifest(
     dataset = payload["dataset"]
     if not isinstance(dataset, dict):
         raise ModelArtifactError("model_incompatible", "dataset must be an object")
-    _exact_keys(dataset, {"counts", "fingerprint", "recording_ids"}, "dataset")
+    _exact_keys(
+        dataset,
+        {"counts", "dataset_id", "fingerprint", "recording_ids", "revision_id"},
+        "dataset",
+    )
+    dataset_id, dataset_revision_id = _validate_dataset_identity(
+        dataset["dataset_id"],
+        dataset["revision_id"],
+    )
     fingerprint = dataset["fingerprint"]
     if not _valid_sha256(fingerprint):
         raise ModelArtifactError("model_incompatible", "Dataset fingerprint is invalid")
@@ -594,10 +684,13 @@ def _parse_manifest(
     ):
         raise ModelArtifactError("model_incompatible", "Dataset recording_ids are invalid")
     counts = dataset["counts"]
-    if not isinstance(counts, dict) or set(counts) != set(ALLOWED_LABELS):
-        raise ModelArtifactError("model_incompatible", "Dataset counts must contain A, B, and C")
+    if not isinstance(counts, dict) or set(counts) != set(MOTION_LABELS):
+        raise ModelArtifactError(
+            "model_incompatible",
+            f"Dataset counts must contain {', '.join(MOTION_LABELS)}",
+        )
     count_values: list[int] = []
-    for label in ALLOWED_LABELS:
+    for label in MOTION_LABELS:
         count = counts[label]
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             raise ModelArtifactError("model_incompatible", "Dataset counts must be non-negative")
@@ -616,7 +709,7 @@ def _parse_manifest(
         or tuple(sorted(holdout_ids)) != holdout_ids
         or set(train_ids).intersection(holdout_ids)
         or tuple(sorted((*train_ids, *holdout_ids))) != recording_ids
-        or len(holdout_ids) != HOLDOUT_PER_CLASS * len(ALLOWED_LABELS)
+        or len(holdout_ids) != HOLDOUT_PER_CLASS * len(MOTION_LABELS)
     ):
         raise ModelArtifactError("model_incompatible", "Evaluation split is invalid")
 
@@ -639,6 +732,9 @@ def _parse_manifest(
         model_id=expected_model_id,
         created_at=created_at,
         calibration_id=expected_calibration_id,
+        imu_profile_id=expected_imu_profile_id,
+        dataset_id=dataset_id,
+        dataset_revision_id=dataset_revision_id,
         dataset_fingerprint=fingerprint,
         dataset_recording_ids=recording_ids,
         dataset_counts=tuple(count_values),  # type: ignore[arg-type]
@@ -650,7 +746,11 @@ def _parse_manifest(
     )
 
 
-def _read_current_manifest(root: Path, profile: CalibrationProfile) -> ModelManifest:
+def _read_current_manifest(
+    root: Path,
+    profile: CalibrationProfile,
+    imu_profile_id: str,
+) -> ModelManifest:
     pointer_path = root / "current.json"
     if not pointer_path.exists() and not pointer_path.is_symlink():
         raise ModelArtifactError("model_missing", "No trained model is active")
@@ -687,18 +787,36 @@ def _read_current_manifest(root: Path, profile: CalibrationProfile) -> ModelMani
     manifest_bytes = _read_regular_file(model_directory / "manifest.json", "manifest.json")
     if _sha256(manifest_bytes) != expected_manifest_hash:
         raise ModelArtifactError("model_incompatible", "Manifest hash does not match current.json")
-    return _parse_manifest(manifest_bytes, model_id, profile.calibration_id)
+    return _parse_manifest(
+        manifest_bytes,
+        model_id,
+        profile.calibration_id,
+        imu_profile_id,
+    )
 
 
-def _validate_dataset(manifest: ModelManifest, catalog: DatasetCatalog) -> None:
+def _validate_dataset(
+    manifest: ModelManifest,
+    catalog: DatasetCatalog,
+    *,
+    dataset_id: str,
+    dataset_revision_id: str,
+) -> None:
     if catalog.issues:
         raise ModelArtifactError(
             "dataset_issues",
             "Dataset contains invalid recordings; prediction is blocked",
         )
+    if manifest.dataset_id != dataset_id or manifest.dataset_revision_id != dataset_revision_id:
+        raise ModelArtifactError(
+            "model_incompatible",
+            "Model dataset identity does not match the selected dataset revision",
+        )
     recording_ids = tuple(sorted(item.recording.recording_id for item in catalog.recordings))
     if (
-        catalog.fingerprint != manifest.dataset_fingerprint
+        catalog.calibration_id != manifest.calibration_id
+        or catalog.imu_profile_id != manifest.imu_profile_id
+        or catalog.fingerprint != manifest.dataset_fingerprint
         or recording_ids != manifest.dataset_recording_ids
         or catalog.counts != manifest.count_map
     ):
@@ -720,6 +838,37 @@ def _validate_dataset(manifest: ModelManifest, catalog: DatasetCatalog) -> None:
         )
 
 
+def _validate_registry_revision(
+    manifest: ModelManifest,
+    loaded: LoadedDataset,
+) -> None:
+    metadata = loaded.metadata
+    revision = loaded.revision
+    if (
+        metadata.dataset_id != manifest.dataset_id
+        or revision.dataset_id != manifest.dataset_id
+        or revision.revision_id != manifest.dataset_revision_id
+        or metadata.labels != MOTION_LABELS
+        or metadata.calibration_id != manifest.calibration_id
+        or metadata.imu_profile_id != manifest.imu_profile_id
+        or metadata.feature_schema_name != FEATURE_SCHEMA_NAME
+        or metadata.feature_schema_version != FEATURE_SCHEMA_VERSION
+    ):
+        raise ModelArtifactError(
+            "model_incompatible",
+            "Model identity does not match the selected unified dataset revision",
+        )
+    if (
+        revision.recording_ids != manifest.dataset_recording_ids
+        or revision.counts != manifest.dataset_counts
+        or revision.data_fingerprint != manifest.dataset_fingerprint
+    ):
+        raise ModelArtifactError(
+            "model_stale",
+            "The selected dataset revision no longer matches model provenance",
+        )
+
+
 def _read_model_bytes(root: Path, manifest: ModelManifest) -> bytes:
     model_bytes = _read_regular_file(
         root / manifest.model_id / "model.joblib",
@@ -735,17 +884,31 @@ def _validate_loaded_estimator(value: object) -> RandomForestClassifier:
         return validate_estimator(value)
     except ModelError as exc:
         raise ModelArtifactError("model_incompatible", str(exc)) from exc
+    except Exception as exc:
+        raise ModelArtifactError(
+            "model_incompatible",
+            f"Could not validate model estimator: {exc}",
+        ) from exc
 
 
 def load_current_model(
     root: str | Path,
     catalog: DatasetCatalog,
     profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
+    dataset_id: str,
+    dataset_revision_id: str,
 ) -> LoadedModel:
     """Validate trust, compatibility, and staleness before deserializing model bytes."""
     root_path = _model_root(root, create=False)
-    manifest = _read_current_manifest(root_path, profile)
-    _validate_dataset(manifest, catalog)
+    manifest = _read_current_manifest(root_path, profile, imu_profile_id)
+    _validate_dataset(
+        manifest,
+        catalog,
+        dataset_id=dataset_id,
+        dataset_revision_id=dataset_revision_id,
+    )
     model_bytes = _read_model_bytes(root_path, manifest)
     try:
         candidate = joblib.load(io.BytesIO(model_bytes))
@@ -760,13 +923,22 @@ def inspect_current_model(
     root: str | Path,
     catalog: DatasetCatalog,
     profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
+    dataset_id: str,
+    dataset_revision_id: str,
 ) -> ModelStatus:
     """Return model metadata and staleness without ever unpickling estimator bytes."""
     manifest: ModelManifest | None = None
     try:
         root_path = _model_root(root, create=False)
-        manifest = _read_current_manifest(root_path, profile)
-        _validate_dataset(manifest, catalog)
+        manifest = _read_current_manifest(root_path, profile, imu_profile_id)
+        _validate_dataset(
+            manifest,
+            catalog,
+            dataset_id=dataset_id,
+            dataset_revision_id=dataset_revision_id,
+        )
         _read_model_bytes(root_path, manifest)
     except ModelArtifactError as exc:
         if exc.code == "model_missing":
@@ -798,9 +970,13 @@ def inspect_current_model(
     )
 
 
-def _active_model_id(root: Path, profile: CalibrationProfile) -> str | None:
+def _active_model_id(
+    root: Path,
+    profile: CalibrationProfile,
+    imu_profile_id: str,
+) -> str | None:
     try:
-        return _read_current_manifest(root, profile).model_id
+        return _read_current_manifest(root, profile, imu_profile_id).model_id
     except ModelArtifactError as exc:
         if exc.code == "model_missing":
             return None
@@ -814,6 +990,7 @@ def inspect_model(
     data_root: Path,
     profile: CalibrationProfile,
     *,
+    imu_profile_id: str,
     active_model_id: str | None = None,
 ) -> ModelCatalogEntry:
     root_path = _model_root(root, create=False)
@@ -839,18 +1016,28 @@ def inspect_model(
             manifest_bytes,
             safe_id,
             profile.calibration_id,
+            imu_profile_id,
         )
-        revision = resolve_dataset_revision(
+        revision = load_dataset_revision(
             dataset_root,
-            manifest.dataset_recording_ids,
-            manifest.dataset_fingerprint,
+            manifest.dataset_id,
+            manifest.dataset_revision_id,
+            profile,
+            imu_profile_id=imu_profile_id,
         )
-        catalog = scan_recording_ids(
+        _validate_registry_revision(manifest, revision)
+        catalog = scan_motion_recording_ids(
             data_root,
             revision.revision.recording_ids,
             profile,
+            imu_profile_id=imu_profile_id,
         )
-        _validate_dataset(manifest, catalog)
+        _validate_dataset(
+            manifest,
+            catalog,
+            dataset_id=revision.metadata.dataset_id,
+            dataset_revision_id=revision.revision.revision_id,
+        )
         _read_model_bytes(root_path, manifest)
     except (OSError, ModelArtifactError, DatasetRegistryError) as exc:
         code = getattr(exc, "code", "model_incompatible")
@@ -891,12 +1078,14 @@ def list_models(
     dataset_root: Path,
     data_root: Path,
     profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
 ) -> ModelCatalog:
     root_path = _model_root(root, create=False)
     if not root_path.exists():
         return ModelCatalog(models=())
     try:
-        active_id = _active_model_id(root_path, profile)
+        active_id = _active_model_id(root_path, profile, imu_profile_id)
     except ModelArtifactError:
         active_id = None
     models: list[ModelCatalogEntry] = []
@@ -913,6 +1102,7 @@ def list_models(
                     dataset_root,
                     data_root,
                     profile,
+                    imu_profile_id=imu_profile_id,
                     active_model_id=active_id,
                 )
             )
@@ -934,19 +1124,36 @@ def load_current_registry_model(
     dataset_root: Path,
     data_root: Path,
     profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
 ) -> LoadedModel:
     root_path = _model_root(root, create=False)
-    manifest = _read_current_manifest(root_path, profile)
+    manifest = _read_current_manifest(root_path, profile, imu_profile_id)
     try:
-        revision = resolve_dataset_revision(
+        revision = load_dataset_revision(
             dataset_root,
-            manifest.dataset_recording_ids,
-            manifest.dataset_fingerprint,
+            manifest.dataset_id,
+            manifest.dataset_revision_id,
+            profile,
+            imu_profile_id=imu_profile_id,
         )
     except DatasetRegistryError as exc:
         raise ModelArtifactError("model_stale", str(exc)) from exc
-    catalog = scan_recording_ids(data_root, revision.revision.recording_ids, profile)
-    return load_current_model(root_path, catalog, profile)
+    _validate_registry_revision(manifest, revision)
+    catalog = scan_motion_recording_ids(
+        data_root,
+        revision.revision.recording_ids,
+        profile,
+        imu_profile_id=imu_profile_id,
+    )
+    return load_current_model(
+        root_path,
+        catalog,
+        profile,
+        imu_profile_id=imu_profile_id,
+        dataset_id=revision.metadata.dataset_id,
+        dataset_revision_id=revision.revision.revision_id,
+    )
 
 
 def activate_model(
@@ -955,6 +1162,8 @@ def activate_model(
     dataset_root: Path,
     data_root: Path,
     profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
 ) -> ModelCatalogEntry:
     root_path = _model_root(root, create=False)
     entry = inspect_model(
@@ -963,6 +1172,7 @@ def activate_model(
         dataset_root,
         data_root,
         profile,
+        imu_profile_id=imu_profile_id,
     )
     if not entry.activation_allowed or entry.recording_ids is None:
         raise ModelArtifactError(entry.code, entry.message)
@@ -970,9 +1180,35 @@ def activate_model(
         root_path / entry.model_id / "manifest.json",
         "manifest.json",
     )
-    manifest = _parse_manifest(manifest_bytes, entry.model_id, profile.calibration_id)
-    catalog = scan_recording_ids(data_root, entry.recording_ids, profile)
-    _validate_dataset(manifest, catalog)
+    manifest = _parse_manifest(
+        manifest_bytes,
+        entry.model_id,
+        profile.calibration_id,
+        imu_profile_id,
+    )
+    try:
+        revision = load_dataset_revision(
+            dataset_root,
+            manifest.dataset_id,
+            manifest.dataset_revision_id,
+            profile,
+            imu_profile_id=imu_profile_id,
+        )
+    except DatasetRegistryError as exc:
+        raise ModelArtifactError("model_stale", str(exc)) from exc
+    _validate_registry_revision(manifest, revision)
+    catalog = scan_motion_recording_ids(
+        data_root,
+        revision.revision.recording_ids,
+        profile,
+        imu_profile_id=imu_profile_id,
+    )
+    _validate_dataset(
+        manifest,
+        catalog,
+        dataset_id=manifest.dataset_id,
+        dataset_revision_id=manifest.dataset_revision_id,
+    )
     model_bytes = _read_model_bytes(root_path, manifest)
     try:
         candidate = joblib.load(io.BytesIO(model_bytes))
@@ -994,6 +1230,7 @@ def activate_model(
         dataset_root,
         data_root,
         profile,
+        imu_profile_id=imu_profile_id,
         active_model_id=entry.model_id,
     )
 
@@ -1002,13 +1239,15 @@ def delete_model_artifact(
     root: str | Path,
     model_id: str,
     profile: CalibrationProfile,
+    *,
+    imu_profile_id: str,
 ) -> bool:
     root_path = _model_root(root, create=False)
     safe_id = _validate_model_id(model_id)
     directory = root_path / safe_id
     if directory.is_symlink() or not directory.is_dir():
         raise ModelArtifactError("model_missing", f"Unknown model: {safe_id}")
-    active_id = _active_model_id(root_path, profile)
+    active_id = _active_model_id(root_path, profile, imu_profile_id)
     was_active = active_id == safe_id
     staged = root_path / f".deleting-{safe_id}-{uuid.uuid4().hex}"
     os.replace(directory, staged)
@@ -1043,12 +1282,19 @@ def _validate_training_result(result: TrainingResult) -> None:
         raise ModelArtifactError(
             "model_incompatible", "Training result calibration is inconsistent"
         )
-    labels = {item.recording.label for item in all_items}
-    if labels != set(ALLOWED_LABELS):
+    imu_profile_ids = {item.recording.imu_profile_id for item in all_items}
+    if imu_profile_ids != {result.imu_profile_id}:
         raise ModelArtifactError(
-            "model_incompatible", "Training labels must be exactly A, B, and C"
+            "model_incompatible",
+            "Training result IMU profile is inconsistent",
         )
-    for label in ALLOWED_LABELS:
+    labels = {item.recording.label for item in all_items}
+    if labels != set(MOTION_LABELS):
+        raise ModelArtifactError(
+            "model_incompatible",
+            f"Training labels must be exactly {', '.join(MOTION_LABELS)}",
+        )
+    for label in MOTION_LABELS:
         total = sum(item.recording.label == label for item in all_items)
         held_out = sum(item.recording.label == label for item in result.split.holdout)
         if total < MIN_RECORDINGS_PER_CLASS or held_out != HOLDOUT_PER_CLASS:
@@ -1063,15 +1309,20 @@ def _build_manifest(
     model_id: str,
     created_at: datetime,
     model_sha256: str,
+    dataset_id: str,
+    dataset_revision_id: str,
 ) -> ModelManifest:
     all_items = (*result.split.train, *result.split.holdout)
     counts = tuple(
-        sum(item.recording.label == label for item in all_items) for label in ALLOWED_LABELS
+        sum(item.recording.label == label for item in all_items) for label in MOTION_LABELS
     )
     return ModelManifest(
         model_id=model_id,
         created_at=created_at.isoformat(),
         calibration_id=result.calibration_id,
+        imu_profile_id=result.imu_profile_id,
+        dataset_id=dataset_id,
+        dataset_revision_id=dataset_revision_id,
         dataset_fingerprint=result.dataset_fingerprint,
         dataset_recording_ids=result.all_recording_ids,
         dataset_counts=counts,  # type: ignore[arg-type]
@@ -1091,14 +1342,19 @@ def publish_model(
     result: TrainingResult,
     root: str | Path,
     *,
+    dataset_id: str,
+    dataset_revision_id: str,
     model_id: str | None = None,
     created_at: datetime | None = None,
     activation_gate: ModelActivationGate | None = None,
     display_name: str | None = None,
 ) -> ModelManifest:
     """Publish one immutable artifact, then atomically make it current."""
-    root_path = _model_root(root, create=True)
     _validate_training_result(result)
+    safe_dataset_id, safe_dataset_revision_id = _validate_dataset_identity(
+        dataset_id,
+        dataset_revision_id,
+    )
     timestamp = created_at or datetime.now(UTC)
     if timestamp.tzinfo is None or timestamp.utcoffset() is None:
         raise ModelArtifactError("model_incompatible", "created_at must include a timezone")
@@ -1108,6 +1364,7 @@ def publish_model(
     normalized_display_name = (
         validate_model_display_name(display_name) if display_name is not None else None
     )
+    root_path = _model_root(root, create=True)
     destination = root_path / chosen_id
     if destination.exists() or destination.is_symlink():
         raise ModelArtifactError("model_exists", f"Model artifact {chosen_id} already exists")
@@ -1115,7 +1372,14 @@ def publish_model(
     model_buffer = io.BytesIO()
     joblib.dump(result.model, model_buffer)
     model_bytes = model_buffer.getvalue()
-    manifest = _build_manifest(result, chosen_id, timestamp, _sha256(model_bytes))
+    manifest = _build_manifest(
+        result,
+        chosen_id,
+        timestamp,
+        _sha256(model_bytes),
+        safe_dataset_id,
+        safe_dataset_revision_id,
+    )
     manifest_bytes = _json_bytes(_manifest_payload(manifest))
 
     with tempfile.TemporaryDirectory(
@@ -1137,7 +1401,12 @@ def publish_model(
         staged_model_bytes = _read_regular_file(staged_model / "model.joblib", "staged model")
         if _sha256(staged_model_bytes) != manifest.model_sha256:
             raise ModelArtifactError("model_incompatible", "Staged model hash failed validation")
-        parsed = _parse_manifest(manifest_bytes, chosen_id, result.calibration_id)
+        parsed = _parse_manifest(
+            manifest_bytes,
+            chosen_id,
+            result.calibration_id,
+            result.imu_profile_id,
+        )
         if parsed != manifest:
             raise ModelArtifactError("model_incompatible", "Staged manifest failed validation")
         try:
@@ -1172,6 +1441,7 @@ __all__ = [
     "MODEL_ARTIFACT_SCHEMA_VERSION",
     "MODEL_DISPLAY_NAME_MAX_LENGTH",
     "MODEL_DISPLAY_SCHEMA_VERSION",
+    "MODEL_METRICS_SCHEMA_VERSION",
     "LoadedModel",
     "ModelActivationGate",
     "ModelArtifactError",

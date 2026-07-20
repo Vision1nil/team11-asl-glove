@@ -162,6 +162,25 @@ def test_uint32_rollover_is_not_counted_as_loss() -> None:
     assert snapshot.out_of_order_packets == 0
 
 
+@pytest.mark.parametrize(
+    ("previous", "current", "expected"),
+    [
+        (10, 15, True),
+        (UINT32_MAX, 0, True),
+        (10, 10, False),
+        (10, 9, False),
+        (0, 2**31, False),
+    ],
+    ids=["gap", "rollover", "equal", "backward", "ambiguous-half-range"],
+)
+def test_strict_uint32_forward_order(
+    previous: int,
+    current: int,
+    expected: bool,
+) -> None:
+    assert sources_module.is_strictly_forward_uint32(previous, current) is expected
+
+
 def test_changed_boot_id_resets_baselines_and_counts_restart() -> None:
     tracker = SensorStreamTracker()
 

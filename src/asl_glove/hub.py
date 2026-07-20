@@ -9,6 +9,7 @@ from copy import deepcopy
 from typing import Any, Protocol
 
 from asl_glove.captions import default_caption_dashboard_state
+from asl_glove.motion import MOTION_LABELS
 from asl_glove.packet_feed import PacketFeed
 from asl_glove.protocol import SensorPacket
 from asl_glove.sources import SourceSnapshot
@@ -23,7 +24,6 @@ OPERATIONAL_STATE_KEYS = frozenset(
         "collection",
         "dataset",
         "model",
-        "motion",
         "prediction",
         "workflow",
     )
@@ -75,7 +75,7 @@ def default_dashboard_state() -> DashboardState:
             "sample_count": 0,
         },
         "dataset": {
-            "counts": {"A": 0, "B": 0, "C": 0},
+            "counts": {label: 0 for label in MOTION_LABELS},
             "total": 0,
             "fingerprint": None,
             "issues": [],
@@ -97,11 +97,12 @@ def default_dashboard_state() -> DashboardState:
             "stable_count": 0,
             "required_count": 0,
             "confirmed": None,
-            "probabilities": {"A": 0.0, "B": 0.0, "C": 0.0},
+            "probabilities": {label: 0.0 for label in MOTION_LABELS},
             "cooldown": False,
             "neutral_required": False,
         },
         "workflow": {
+            "available": False,
             "status": "idle",
             "operation": None,
             "operation_id": None,
@@ -111,42 +112,6 @@ def default_dashboard_state() -> DashboardState:
             "remaining_ms": 0,
             "message": "Ready",
             "error_code": None,
-        },
-        "motion": {
-            "available": False,
-            "session_id": None,
-            "dataset": {
-                "counts": {"MILK": 0, "NEUTRAL": 0, "OTHER": 0},
-                "total": 0,
-                "fingerprint": None,
-                "issues": [],
-                "minimum_per_class": 5,
-                "ready_for_training": False,
-            },
-            "model": {
-                "status": "missing",
-                "code": "model_missing",
-                "model_id": None,
-                "message": "No wrist-motion model loaded",
-                "metrics": None,
-            },
-            "prediction": {
-                "label": None,
-                "best_label": None,
-                "confidence": None,
-                "probabilities": {"MILK": 0.0, "NEUTRAL": 0.0, "OTHER": 0.0},
-            },
-            "workflow": {
-                "status": "idle",
-                "operation": None,
-                "operation_id": None,
-                "phase": None,
-                "sample_count": 0,
-                "required_count": 30,
-                "remaining_ms": 0,
-                "message": "Wrist motion is not configured",
-                "error_code": None,
-            },
         },
         "captions": default_caption_dashboard_state(),
     }
@@ -167,6 +132,7 @@ def _packet_state(packet: SensorPacket | None) -> dict[str, object] | None:
             "capture_id": packet.capture_id,
             "gyro_mdps": list(packet.gyro_mdps or ()),
             "angle_mdeg": list(packet.angle_mdeg or ()),
+            "accel_mg": list(packet.accel_mg or ()),
         }
     return state
 
@@ -192,20 +158,6 @@ def source_dashboard_state(snapshot: SourceSnapshot) -> DashboardState:
     }
     state["packet"] = _packet_state(stream.last_packet)
     return state
-
-
-def _deep_merge(
-    existing: Mapping[str, Any],
-    patch: Mapping[str, Any],
-) -> dict[str, Any]:
-    merged = deepcopy(dict(existing))
-    for key, value in patch.items():
-        current = merged.get(key)
-        if isinstance(current, Mapping) and isinstance(value, Mapping):
-            merged[key] = _deep_merge(current, value)
-        else:
-            merged[key] = deepcopy(value)
-    return merged
 
 
 class SensorHub:
@@ -273,10 +225,7 @@ class SensorHub:
         async with self._condition:
             updated = deepcopy(self._state)
             for name, values in patches.items():
-                if name == "motion":
-                    updated[name] = _deep_merge(updated[name], values)
-                else:
-                    updated[name] = updated[name] | values
+                updated[name] = updated[name] | values
             if updated == self._state:
                 return self._version
             self._state = updated

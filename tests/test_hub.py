@@ -141,6 +141,24 @@ def test_default_state_is_honestly_disconnected_and_unavailable() -> None:
     assert state["calibration"]["status"] == "missing"
     assert state["model"]["status"] == "missing"
     assert state["prediction"]["confirmed"] is None
+    assert state["dataset"]["counts"] == {
+        "A": 0,
+        "B": 0,
+        "C": 0,
+        "MILK": 0,
+        "NEUTRAL": 0,
+        "OTHER": 0,
+    }
+    assert state["prediction"]["probabilities"] == {
+        "A": 0.0,
+        "B": 0.0,
+        "C": 0.0,
+        "MILK": 0.0,
+        "NEUTRAL": 0.0,
+        "OTHER": 0.0,
+    }
+    assert state["workflow"]["available"] is False
+    assert "motion" not in state
     assert state["captions"] == {
         "available": False,
         "enabled": False,
@@ -172,7 +190,7 @@ def test_source_snapshot_becomes_json_safe_dashboard_state() -> None:
     assert state["transport"]["missing_packets"] == 0
 
 
-def test_v2_source_snapshot_preserves_motion_fields_as_json_arrays() -> None:
+def test_v2_source_snapshot_preserves_motion_and_acceleration_fields_as_json_arrays() -> None:
     packet = SensorPacket(
         schema_version=2,
         boot_id=88,
@@ -182,6 +200,7 @@ def test_v2_source_snapshot_preserves_motion_fields_as_json_arrays() -> None:
         capture_id=41,
         gyro_mdps=(-850, 125, 3100),
         angle_mdeg=(-25, 10, 84),
+        accel_mg=(12, -31, 1004),
     )
     snapshot = SourceSnapshot(
         source_name="serial",
@@ -214,6 +233,7 @@ def test_v2_source_snapshot_preserves_motion_fields_as_json_arrays() -> None:
         "flex": [100, 200, 300, 400, 500],
         "gyro_mdps": [-850, 125, 3100],
         "angle_mdeg": [-25, 10, 84],
+        "accel_mg": [12, -31, 1004],
     }
 
 
@@ -398,7 +418,10 @@ async def test_identical_patch_does_not_wake_waiters() -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("name", ["source", "transport", "packet", "schema_version", "unknown"])
+@pytest.mark.parametrize(
+    "name",
+    ["source", "transport", "packet", "motion", "schema_version", "unknown"],
+)
 async def test_patch_sections_rejects_non_operational_sections(name: str) -> None:
     hub = SensorHub()
 
@@ -415,33 +438,6 @@ async def test_patch_sections_requires_mapping_values_and_is_atomic_on_error() -
         await hub.patch_sections(model=None)  # type: ignore[arg-type]
 
     assert await hub.snapshot() == before
-
-
-@pytest.mark.anyio
-async def test_motion_patch_preserves_the_complete_nested_state_contract() -> None:
-    hub = SensorHub()
-
-    await hub.patch_sections(
-        motion={
-            "workflow": {
-                "status": "running",
-                "phase": "countdown",
-            }
-        }
-    )
-
-    _, state = await hub.snapshot()
-    assert state["motion"]["workflow"] == {
-        "status": "running",
-        "operation": None,
-        "operation_id": None,
-        "phase": "countdown",
-        "sample_count": 0,
-        "required_count": 30,
-        "remaining_ms": 0,
-        "message": "Wrist motion is not configured",
-        "error_code": None,
-    }
 
 
 @pytest.mark.anyio

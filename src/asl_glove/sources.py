@@ -26,6 +26,12 @@ UINT32_MODULUS = UINT32_MAX + 1
 FORWARD_DELTA_LIMIT = UINT32_MODULUS // 2
 
 
+def is_strictly_forward_uint32(previous: int, current: int) -> bool:
+    """Return whether current is strictly forward in modular uint32 order."""
+    delta = (current - previous) & UINT32_MAX
+    return 0 < delta < FORWARD_DELTA_LIMIT
+
+
 def _random_motion_capture_token() -> int:
     return secrets.randbelow(UINT32_MAX) + 1
 
@@ -110,7 +116,10 @@ class SensorStreamTracker:
                 if delta == 0:
                     self.duplicate_packets += 1
                     update_baseline = False
-                elif delta > FORWARD_DELTA_LIMIT:
+                elif not is_strictly_forward_uint32(
+                    previous.sequence,
+                    packet.sequence,
+                ):
                     self.out_of_order_packets += 1
                     update_baseline = False
                 elif delta > 1:
