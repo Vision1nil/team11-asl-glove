@@ -300,6 +300,19 @@ class OpenAITranscriptionSession:
 
         return len(self._commit_indexes)
 
+    @property
+    def cleanup_complete(self) -> bool:
+        """Whether no provider socket or lifecycle operation remains active."""
+
+        return (
+            not self._ready
+            and self._websocket is None
+            and not self._retained_websockets
+            and (self._opening_task is None or self._opening_task.done())
+            and (self._closing_task is None or self._closing_task.done())
+            and (self._socket_close_task is None or self._socket_close_task.done())
+        )
+
     async def open(self) -> None:
         """Open or reuse one session without holding the state lock over I/O.
 

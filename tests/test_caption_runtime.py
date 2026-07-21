@@ -154,6 +154,30 @@ class FakeProvider:
         await asyncio.wait_for(event.wait(), timeout=0.5)
 
 
+class CloseOnCancelledSendProvider(FakeProvider):
+    """Match the real OpenAI adapter's cancellation-triggered socket close."""
+
+    def __init__(self, events: list[str], *, send_gate: asyncio.Event) -> None:
+        super().__init__(events, send_gate=send_gate)
+        self.closed = False
+
+    async def send(self, action: object) -> None:
+        if isinstance(action, AudioClear) and self.closed:
+            self.events.append("provider.clear.after_close")
+            raise RuntimeError("provider already closed")
+        try:
+            await super().send(action)
+        except asyncio.CancelledError:
+            await self.close()
+            raise
+
+    async def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        await super().close()
+
+
 class FakeSegmenter:
     def __init__(self, actions: list[object] | None = None) -> None:
         self.actions = actions or []
@@ -437,6 +461,31 @@ async def test_stop_cancels_a_stuck_send_after_the_bounded_drain_window() -> Non
 
 
 @pytest.mark.anyio
+async def test_stop_accepts_close_fallback_when_cancelled_send_prevents_clear() -> None:
+    events: list[str] = []
+    microphone = FakeMicrophone(events)
+    provider = CloseOnCancelledSendProvider(events, send_gate=asyncio.Event())
+    session = R4CaptionSession(
+        microphone=microphone,
+        provider=provider,
+        segmenter=FakeSegmenter([AudioAppend(b"pcm")]),
+        pump_drain_timeout_s=0.001,
+    )
+    await session.start()
+    microphone.emit(b"frame")
+    await provider.send_entered.wait()
+
+    await session.stop()
+
+    assert provider.send_cancellations == 1
+    assert provider.close_calls == 1
+    assert provider.closed is True
+    assert provider.sent == [AudioAppend(b"pcm")]
+    assert "provider.clear.after_close" in events
+    assert session.pending_task_count == 0
+
+
+@pytest.mark.anyio
 async def test_stop_during_provider_open_interrupts_start_without_starting_mic() -> None:
     events: list[str] = []
     gate = asyncio.Event()
@@ -556,6 +605,48 @@ class ShieldedBoundedCloseProvider(FakeProvider):
         self.close_finished.set()
 
 
+class CleanupConfirmedAfterCancellationMicrophone(FakeMicrophone):
+    """Close finishes real cleanup before preserving caller cancellation."""
+
+    def __init__(self, events: list[str]) -> None:
+        super().__init__(events)
+        self.cleanup_complete = False
+        self.close_cancellations = 0
+        self._never = asyncio.Event()
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.events.append("microphone.close")
+        self.close_entered.set()
+        try:
+            await self._never.wait()
+        except asyncio.CancelledError:
+            self.close_cancellations += 1
+            self._frames.put_nowait(None)
+            self.cleanup_complete = True
+            raise
+
+
+class CleanupConfirmedAfterCancellationProvider(FakeProvider):
+    """Close finishes real cleanup before preserving caller cancellation."""
+
+    def __init__(self, events: list[str]) -> None:
+        super().__init__(events)
+        self.cleanup_complete = False
+        self.close_cancellations = 0
+        self._never = asyncio.Event()
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.events.append("provider.close")
+        try:
+            await self._never.wait()
+        except asyncio.CancelledError:
+            self.close_cancellations += 1
+            self.cleanup_complete = True
+            raise
+
+
 class CancellationResistantProvider(FakeProvider):
     def __init__(self, events: list[str]) -> None:
         super().__init__(events)
@@ -660,6 +751,52 @@ async def test_cleanup_reaps_adapter_that_shields_its_bounded_child() -> None:
         assert session.pending_task_count == 0
     finally:
         await asyncio.wait_for(provider.close_finished.wait(), timeout=0.5)
+
+
+@pytest.mark.anyio
+async def test_stop_accepts_cancelled_microphone_close_after_confirmed_cleanup() -> None:
+    events: list[str] = []
+    microphone = CleanupConfirmedAfterCancellationMicrophone(events)
+    provider = FakeProvider(events)
+    session = R4CaptionSession(
+        microphone=microphone,
+        provider=provider,
+        segmenter=FakeSegmenter(),
+        cleanup_timeout_s=0.2,
+        operation_timeout_s=0.02,
+        control_operation_timeout_s=0.02,
+    )
+    await session.start()
+
+    await session.stop()
+
+    assert microphone.close_cancellations == 1
+    assert microphone.cleanup_complete is True
+    assert provider.close_calls == 1
+    assert session.pending_task_count == 0
+
+
+@pytest.mark.anyio
+async def test_stop_accepts_cancelled_provider_close_after_confirmed_cleanup() -> None:
+    events: list[str] = []
+    microphone = FakeMicrophone(events)
+    provider = CleanupConfirmedAfterCancellationProvider(events)
+    session = R4CaptionSession(
+        microphone=microphone,
+        provider=provider,
+        segmenter=FakeSegmenter(),
+        cleanup_timeout_s=0.2,
+        operation_timeout_s=0.02,
+        control_operation_timeout_s=0.02,
+    )
+    await session.start()
+
+    await session.stop()
+
+    assert microphone.close_calls == 1
+    assert provider.close_cancellations == 1
+    assert provider.cleanup_complete is True
+    assert session.pending_task_count == 0
 
 
 @pytest.mark.anyio

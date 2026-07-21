@@ -442,11 +442,14 @@ async def test_arecord_close_is_idempotent_and_terminates_and_waits_once() -> No
         device="plughw:CARD=Mic,DEV=0",
         process_factory=ProcessFactory(process),
     )
+    assert microphone.cleanup_complete is False
     await microphone.start()
+    assert microphone.cleanup_complete is False
 
     await microphone.close()
     await microphone.close()
 
+    assert microphone.cleanup_complete is True
     assert process.terminate_calls == 1
     assert process.kill_calls == 0
     assert process.wait_calls == 1
@@ -666,6 +669,7 @@ async def test_cancelling_close_waits_for_kill_and_reap_before_propagating() -> 
     assert process.wait_calls == 2
     assert process.returncode == -9
     assert microphone._process is None
+    assert microphone.cleanup_complete is True
 
 
 @pytest.mark.anyio
