@@ -208,6 +208,23 @@ class ArecordMicrophone:
             str(self.frame_samples),
         )
 
+    @property
+    def cleanup_complete(self) -> bool:
+        """Whether the recorder is closed and its detached process was reaped."""
+
+        if not self._closed or self._process is not None:
+            return False
+        cleanup_task = self._cleanup_task
+        if cleanup_task is None:
+            return True
+        if not cleanup_task.done() or cleanup_task.cancelled():
+            return False
+        try:
+            cleanup_task.result()
+        except (asyncio.CancelledError, Exception):
+            return False
+        return True
+
     async def start(self) -> None:
         """Start the real recorder once, raising instead of substituting fake audio."""
 

@@ -582,6 +582,7 @@ async def test_cancelled_close_finishes_bounded_abort_cleanup_before_propagating
         close_timeout_s=0.01,
     )
     await open_ready(session, websocket)
+    assert session.cleanup_complete is False
     close_task = asyncio.create_task(session.close())
     await asyncio.wait_for(websocket.close_started.wait(), timeout=0.2)
 
@@ -594,6 +595,7 @@ async def test_cancelled_close_finishes_bounded_abort_cleanup_before_propagating
     assert session.ready is False
     assert session._websocket is None
     assert session._closing_task is None
+    assert session.cleanup_complete is True
 
 
 @pytest.mark.anyio
@@ -613,6 +615,7 @@ async def test_close_timeout_retains_handle_when_no_abort_fallback_exists() -> N
     assert websocket.close_cancelled.is_set()
     assert session._websocket is websocket
     assert session._socket_close_task is None
+    assert session.cleanup_complete is False
     with pytest.raises(ProviderError, match="cleanup"):
         await session.open()
     assert len(connector.calls) == 1

@@ -276,7 +276,7 @@ class R4CaptionSession:
 
     async def _stop_once(self) -> None:
         deadline = asyncio.get_running_loop().time() + self._cleanup_timeout_s
-        cleanup_tasks: list[asyncio.Task[object]] = []
+        cleanup_tasks: list[tuple[asyncio.Task[object], object | None]] = []
         async with self._lock:
             start_task = self._start_task
             pump_task = self._pump_task
@@ -289,17 +289,19 @@ class R4CaptionSession:
             deadline=deadline,
             timeout_s=self._operation_timeout_s,
         )
-        cleanup_tasks.append(microphone_task)
+        cleanup_tasks.append((microphone_task, self._microphone))
 
+        clear_is_required = True
         if pump_task is not None:
             if microphone_closed:
-                await self._wait_then_cancel(
+                clear_is_required = await self._wait_then_cancel(
                     cast(asyncio.Task[object], pump_task),
                     deadline=deadline,
                     timeout_s=self._pump_drain_timeout_s,
                 )
             elif not pump_task.done():
                 pump_task.cancel()
+                clear_is_required = False
 
         with suppress(Exception):
             self._segmenter.stop()
@@ -311,7 +313,11 @@ class R4CaptionSession:
                 deadline=deadline,
                 timeout_s=self._control_operation_timeout_s,
             )
-            cleanup_tasks.append(clear_task)
+            # The real provider closes its socket when a stuck audio send is
+            # cancelled. Still attempt the explicit clear, but in that forced
+            # path a successful provider close is the safe discard fallback.
+            if clear_is_required:
+                cleanup_tasks.append((clear_task, None))
 
         async with self._lock:
             receive_task = self._receive_task
@@ -326,7 +332,7 @@ class R4CaptionSession:
             deadline=deadline,
             timeout_s=self._operation_timeout_s,
         )
-        cleanup_tasks.append(provider_close_task)
+        cleanup_tasks.append((provider_close_task, self._provider))
 
         if (
             start_task is not None
@@ -345,7 +351,7 @@ class R4CaptionSession:
         async with self._lock:
             self._started = False
             self._stopped = True
-        if not all(self._task_succeeded(task) for task in cleanup_tasks):
+        if not all(self._cleanup_task_succeeded(task, adapter) for task, adapter in cleanup_tasks):
             raise CaptionRuntimeError("Unable to fully stop the caption session.")
 
     async def _run_external(
@@ -443,3 +449,18 @@ class R4CaptionSession:
         except (asyncio.CancelledError, Exception):
             return False
         return True
+
+    @classmethod
+    def _cleanup_task_succeeded(
+        cls,
+        task: asyncio.Task[object],
+        adapter: object | None,
+    ) -> bool:
+        if cls._task_succeeded(task):
+            return True
+        if not task.done() or not task.cancelled() or adapter is None:
+            return False
+        try:
+            return getattr(adapter, "cleanup_complete", False) is True
+        except Exception:
+            return False
